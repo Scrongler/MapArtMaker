@@ -152,6 +152,8 @@ fn everything_in_the_window_works() {
     let part = name_of(&victim);
     r.click(&part);
     assert_eq!(r.app.state.ticked.len(), 1);
+    r.frame(vec![]);
+    assert!(r.app.progress.as_ref().unwrap().1 == r.app.state.ticked);
     r.click("Block");
     assert!(r.app.sort == (Sort::Name, false));
 
@@ -200,6 +202,61 @@ fn everything_in_the_window_works() {
         for _ in 0..60 { r.frame(vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]); }
         assert!(r.app.split == 0.0);
     }
+
+    // The other "before" picture: no dithering. It stays the same while the strength moves.
+    let undithered = |r: &mut Robot| {
+        let job = r.app.undithered_job;
+        for _ in 0..400 { if !r.app.undithered.is_empty() { break; } r.frame(vec![]); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(!r.app.undithered.is_empty());
+        job
+    };
+    r.click("Original");
+    r.click("No dithering");
+    assert!(r.app.split == 0.5);
+    let job = undithered(&mut r);
+    r.app.state.settings.strength = 40;
+    r.app.changed(&ctx);
+    r.ready();
+    r.frame(vec![]);
+    assert_eq!(r.app.undithered_job, job);
+    r.app.state.settings.sliders[0] = 30;
+    r.app.changed(&ctx);
+    r.ready();
+    r.frame(vec![]);
+    assert_eq!(r.app.undithered_job, job + 1);
+    undithered(&mut r);
+    r.click("No dithering");
+    r.click("Original");
+    r.app.state.settings.sliders[0] = 0;
+    r.app.state.settings.strength = 100;
+    r.app.split = 0.0;
+    r.app.changed(&ctx);
+    r.ready();
+
+    // The light changes the preview only: nothing is built again.
+    let job = r.app.last_job;
+    r.click("As now");
+    r.click("Night");
+    assert!(LIGHTS[r.app.light]["name"] == "Night" && r.app.last_job == job && r.app.build_at.is_none());
+    r.app.light = 0;
+
+    // Finished sections: ticked, passed over, kept apart from the collected blocks, and cleared by a build that changes.
+    let collected = r.app.state.ticked.clone();
+    r.click("Finished");
+    r.click("Next unfinished");
+    r.click("Finished");
+    assert!(r.app.state.finished == [0, 1].into() && r.app.section == 1 && r.app.state.ticked == collected);
+    assert_eq!(State::from_json(&r.app.state.to_json()).finished, [0, 1].into());
+    r.app.changed(&ctx);
+    r.ready();
+    assert_eq!(r.app.state.finished.len(), 2); // the same build again
+    r.app.state.settings.sliders[0] = 60;
+    r.app.changed(&ctx);
+    r.ready();
+    assert!(r.app.state.finished.is_empty() && r.app.status.contains(CLEARED) && r.frame(vec![]).iter().any(|(t, _)| t == CLEARED));
+    r.app.state.settings.sliders[0] = 0;
+    r.app.changed(&ctx);
+    r.ready();
 
     // A small window shows one part at a time; a new picture brings its own part back.
     r.width = 500.0;

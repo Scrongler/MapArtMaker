@@ -158,6 +158,9 @@ pub struct State {
     pub banned: Vec<String>,
     /// Collected items.
     pub ticked: BTreeSet<String>,
+    /// Finished sections, and the fingerprint of the build they belong to.
+    pub finished: BTreeSet<usize>,
+    pub finished_build: u32,
     /// Where to build: X, Z and the height of the lowest block.
     pub place: [i32; 3],
     pub presets: BTreeMap<String, Preset>,
@@ -166,7 +169,7 @@ pub struct State {
 }
 impl Default for State {
     fn default() -> Self {
-        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), place: [0, 0, 100], presets: BTreeMap::new(), theme: "light dark".into() }
+        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), theme: "light dark".into() }
     }
 }
 
@@ -176,12 +179,16 @@ pub struct OpenedProject { pub picture_name: String, pub picture: Vec<u8>, pub c
 
 impl State {
     fn shared(&self) -> Value {
-        json!({ "form": self.settings.to_form(), "choices": choices_json(&self.choices), "banned": self.banned, "ticked": self.ticked, "place": self.place.map(|v| v.to_string()) })
+        json!({ "form": self.settings.to_form(), "choices": choices_json(&self.choices), "banned": self.banned, "ticked": self.ticked, "finished": { "build": self.finished_build, "sections": self.finished }, "place": self.place.map(|v| v.to_string()) })
     }
     fn read_shared(&mut self, v: &Value) {
         self.settings.read_form(&v["form"]);
         if let Some(p) = Preset::read(&json!({ "choices": v["choices"], "banned": v["banned"], "support": "" })) { (self.choices, self.banned) = (p.choices, p.banned); }
         if let Some(t) = v["ticked"].as_array() { self.ticked = t.iter().filter_map(|t| t.as_str().map(Into::into)).collect(); }
+        if let Some(s) = v["finished"]["sections"].as_array() {
+            self.finished = s.iter().filter_map(|n| n.as_u64().map(|n| n as usize)).collect();
+            self.finished_build = v["finished"]["build"].as_u64().unwrap_or(0) as u32;
+        }
         for (i, out) in self.place.iter_mut().enumerate() {
             if let Some(n) = v["place"][i].as_str().and_then(|t| t.parse::<f64>().ok()).filter(|n| n.abs() <= 30_000_000.0) { *out = n.floor() as i32; }
         }
@@ -235,6 +242,7 @@ mod tests {
         s.choices = [(8, Some("white_carpet".to_string())), (9, None)].into();
         s.banned = vec!["stone".into()];
         s.ticked = ["cobblestone".to_string()].into();
+        (s.finished, s.finished_build) = ([0, 63].into(), 4_000_000_000);
         s.place = [-500, 70, 12];
         s
     }
@@ -255,6 +263,15 @@ mod tests {
         assert_eq!(fresh, changed());
     }
 
+    /// The text is what the website writes. Reading and writing it both ways means a preset opens in either version.
+    #[test]
+    fn presets_are_the_same_file_as_on_the_website() {
+        let website = r#"{ "name": "Mine", "choices": { "5": null, "8": "white_wool" }, "banned": ["sand"], "support": "stone" }"#;
+        let (name, preset) = Preset::from_file(website, "x.json").unwrap();
+        assert_eq!((name.as_str(), &preset.choices[&5], preset.choices[&8].as_deref()), ("Mine", &None, Some("white_wool")));
+        let ours: Value = serde_json::from_str(&preset.to_file(&name)).unwrap();
+        assert_eq!(ours, serde_json::from_str::<Value>(website).unwrap());
+    }
     #[test]
     fn damaged_or_foreign_files_change_nothing() {
         for junk in ["", "null", "[]", "{\"app\":\"x\"}", "{\"app\":\"map-art-generator\",\"picture\":{\"data\":\"https://x\"}}"] {

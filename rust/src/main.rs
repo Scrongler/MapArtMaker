@@ -2,7 +2,7 @@
 #![windows_subsystem = "windows"]
 use egui::*;
 use map_art_generator::{build::*, data::*, jobs::*, picture::*, quantize::{Dither, Match, Stair}, saved::*, textures};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -14,6 +14,7 @@ mod window_test;
 const MAX_MAPS: u32 = 256;
 const BIG_BUILD: u32 = 16;
 const READING: &str = "Reading textures…";
+const CLEARED: &str = "The build changed, so your finished sections were cleared.";
 /// Largest texture piece; the preview of a big build is cut into these.
 const TILE: usize = 1024;
 /// Icons next to each other in their sheet. Each has its own edge repeated around it, so no sliver of a neighbor shows.
@@ -89,6 +90,9 @@ const EXAMPLES: [(&str, &[u8]); 3] = [
     ("Street with a big tree.jpg", include_bytes!("../../javascript/src/examples/street.jpg")),
     ("Willow tree.jpg", include_bytes!("../../javascript/src/examples/willow.jpg")),
 ];
+const BEFORES: [&str; 2] = ["Original", "No dithering"];
+/// How the game would light the map: only painted over the preview, so nothing is built again and no file changes.
+static LIGHTS: std::sync::LazyLock<Vec<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../../javascript/src/lights.json")).unwrap());
 const STYLES: [(Dither, Match); 6] = [
     (Dither::Floyd, Match::Oklab), (Dither::Atkinson, Match::Oklab), (Dither::Bayer4, Match::Oklab),
     (Dither::None, Match::Oklab), (Dither::Floyd, Match::Cielab), (Dither::Floyd, Match::Rgb),
@@ -108,6 +112,8 @@ enum Done {
     /// The choice is 0 for the automatic download.
     Textures(u64, Result<(Icons, String), String>),
     Compared(u64, Vec<Made>),
+    /// Map colors and width.
+    Undithered(u64, Vec<u8>, usize),
 }
 
 fn work(tasks: Receiver<Task>, done: Sender<Done>, ctx: Context) {
@@ -152,7 +158,21 @@ struct App {
     center: [f64; 2],
     made: Option<Arc<Made>>,
     original: Option<TextureHandle>,
-    preview: Vec<(TextureHandle, [usize; 4])>,
+    /// What the line over the map compares with: the map without dithering, or else the original.
+    before_undithered: bool,
+    light: usize,
+    undithered: MapTiles,
+    /// What `undithered` belongs to, or is being made for, and the number of that job.
+    undithered_for: Option<(Settings, Choices, Vec<String>, [f64; 2])>,
+    undithered_job: u64,
+    preview: MapTiles,
+    /// The map with only the ticked blocks, and the ticks it was drawn for.
+    progress: Option<(MapTiles, BTreeSet<String>)>,
+    section: usize,
+    /// The section that was counted last, and what it needs.
+    section_parts: Option<(usize, Vec<Part>)>,
+    /// The build changed, so the finished sections are gone. Shows until a section is ticked again.
+    sections_cleared: bool,
     preview_zoom: f32,
     logo: TextureHandle,
     title: TextureHandle,
@@ -203,7 +223,7 @@ impl App {
         let blank = ctx.load_texture("icons", ColorImage::filled([1, 1], Color32::TRANSPARENT), TextureOptions::NEAREST);
         let preset = if state.choices.is_empty() { "Everything".into() } else { String::new() };
         let mut app = Self {
-            stored: state.to_json(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, original: None, preview: vec![], preview_zoom: 1.0,
+            stored: state.to_json(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, sections_cleared: false, preview_zoom: 1.0,
             logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), paper: drawing(&ctx, PAPER, 26), split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
             preset, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), scope: Scope::Whole,
         };
@@ -290,6 +310,7 @@ impl App {
         match Picture::open(name, bytes) {
             Ok(p) => {
                 self.picture = Some(Arc::new(p));
+                self.undithered_for = None;
                 self.picture_file = name.into();
                 self.center = [0.5; 2];
                 self.state.settings.zoom = 1.0;
@@ -311,6 +332,7 @@ impl App {
             Ok(picture) => {
                 self.state = next;
                 self.picture = Some(Arc::new(picture));
+                self.undithered_for = None;
                 self.picture_file = p.picture_name;
                 self.center = p.center;
                 self.preset.clear();
@@ -409,6 +431,22 @@ impl App {
         });
     }
 
+    /// The map without dithering, in full size. Dithering and its strength don't change it, so it stays while their settings move.
+    fn start_undithered(&mut self, ctx: &Context) {
+        let s = &self.state.settings;
+        let wanted = Some((Settings { dither: Dither::None, strength: 0, ..s.clone() }, self.state.choices.clone(), self.state.banned.clone(), self.center));
+        if wanted == self.undithered_for { return; }
+        let Some(job) = self.job(s.columns as usize * MAP, s.rows as usize * MAP) else { return };
+        self.undithered_for = wanted;
+        self.undithered_job += 1;
+        let (id, done, ctx) = (self.undithered_job, self.done_sender.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (colors, width) = compare(&job, &[(Dither::None, job.options.matching)]).ok().and_then(|mut m| m.pop()).map_or((vec![], 1), |m| (m.colors, m.width));
+            let _ = done.send(Done::Undithered(id, colors, width));
+            ctx.request_repaint();
+        });
+    }
+
     fn clear_result(&mut self) {
         self.made = None;
         self.preview.clear();
@@ -420,22 +458,24 @@ impl App {
             Done::Built(id, _) if id != self.last_job => {} // older settings finished late
             Done::Built(_, Err(e)) => { self.clear_result(); self.status.clear(); self.error = e; }
             Done::Built(_, Ok(made)) => {
-                self.preview.clear();
-                for y in (0..made.height).step_by(TILE) {
-                    for x in (0..made.width).step_by(TILE) {
-                        let (w, h) = (TILE.min(made.width - x), TILE.min(made.height - y));
-                        self.preview.push((map_texture(ctx, &made, [x, y, w, h]), [x, y, w, h]));
-                    }
-                }
+                self.preview = map_tiles(ctx, &made.colors, made.width);
+                self.progress = None;
+                self.section_parts = None;
                 self.status = match &made.build {
                     Some(b) => format!("Ready. {} wide, {} high, {} long, with the extra north row.", b.size[0], b.size[1], b.size[2]),
                     None => "Ready. These colors can only be saved as a map file.".into(),
                 };
+                if !self.state.finished.is_empty() && made.build.as_ref().is_some_and(|b| fingerprint(b) != self.state.finished_build) {
+                    self.state.finished.clear();
+                    self.sections_cleared = true;
+                    self.status = format!("{} {CLEARED}", self.status);
+                }
                 if let Scope::Map(i) = self.scope && i >= made.parts.maps.len() { self.scope = Scope::Whole; }
                 self.made = Some(made);
             }
             Done::Saved(Ok(s)) => self.status = s,
-            Done::Compared(id, all) => if id == self.last_job { self.compared = all.iter().map(|m| map_texture(ctx, m, [0, 0, m.width, m.height])).collect(); }
+            Done::Compared(id, all) => if id == self.last_job { self.compared = all.iter().map(|m| map_texture(ctx, &m.colors, m.width, [0, 0, m.width, m.height])).collect(); }
+            Done::Undithered(id, colors, width) => if id == self.undithered_job { self.undithered = map_tiles(ctx, &colors, width); }
             Done::Textures(choice, _) if choice < self.applied => if self.status == READING { self.status.clear(); } // a newer choice is showing already
             Done::Textures(0, Err(e)) => self.texture_note = e,
             Done::Textures(choice, Ok((icons, name))) => {
@@ -627,8 +667,13 @@ impl App {
             ui.add(DragValue::new(&mut s.columns).range(1..=100)).on_hover_text("Maps wide. Drag, or click to type.");
         });
         combo(ui, "Staircasing", &mut s.stair, &STAIRS);
+        if let Some(build) = self.made.as_ref().and_then(|m| m.build.as_ref()) {
+            let (text, tall) = height_note(build.size[1], s.stair);
+            ui.label(if tall { RichText::new(text).color(ui.visuals().error_fg_color).strong() } else { RichText::new(text).weak() });
+        }
         if s.stair == Stair::Full { ui.weak("Not buildable with blocks. Works only as a map file on a server or world you control."); }
         combo(ui, "Dithering", &mut s.dither, &DITHERS);
+        if s.dither != Dither::None { row(ui, "Dither strength", |ui| { ui.add(Slider::new(&mut s.strength, 0..=100)); }); }
         row(ui, "Show on a wall", |ui| { toggle(ui, &mut s.wall); });
         CollapsingHeader::new("More settings").show_unindented(ui, |ui| {
             group(ui, "Map");
@@ -650,7 +695,6 @@ impl App {
             });
             group(ui, "Colors");
             combo(ui, "Color matching", &mut s.matching, &MATCHES);
-            row(ui, "Dither strength", |ui| { ui.add(Slider::new(&mut s.strength, 0..=100)); });
             for (i, name) in ["Brightness", "Contrast", "Saturation"].into_iter().enumerate() { row(ui, name, |ui| { ui.add(Slider::new(&mut s.sliders[i], -100..=100)); }); }
             if ui.button("Reset").blocky().clicked() { s.sliders = [0; 3]; }
             combo(ui, "See-through parts", &mut s.fill, &[(false, "", "Leave empty"), (true, "", "Fill with a color")]);
@@ -675,7 +719,10 @@ impl App {
     }
     fn materials_and_guide(&mut self, ui: &mut Ui, card: Frame) {
         wide_card(ui, card, |ui| self.materials(ui));
-        if self.made.as_ref().is_some_and(|m| m.build.is_some()) { wide_card(ui, card, |ui| self.guide(ui)); }
+        if self.made.as_ref().is_some_and(|m| m.build.is_some()) {
+            wide_card(ui, card, |ui| self.sections(ui));
+            wide_card(ui, card, |ui| self.guide(ui));
+        }
     }
 
     fn save_buttons(&mut self, ui: &mut Ui) {
@@ -714,8 +761,17 @@ impl App {
             ui.strong("In-game map");
             if ui.button("−").blocky().on_hover_text("Make preview smaller").clicked() { self.preview_zoom = (self.preview_zoom / 1.5).max(1.0); }
             if ui.button("+").blocky().on_hover_text("Make preview bigger").clicked() { self.preview_zoom = (self.preview_zoom * 1.5).min(16.0); }
-            if self.hover.is_empty() { ui.weak("Drag the white line to see the original"); } else { ui.label(&self.hover); }
+            if self.hover.is_empty() { ui.weak("Drag the white line to compare"); } else { ui.label(&self.hover); }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Before");
+            let was = self.before_undithered;
+            ComboBox::from_id_salt("before").selected_text(BEFORES[was as usize]).width(110.0).show_ui(ui, |ui| for v in [false, true] { ui.selectable_value(&mut self.before_undithered, v, BEFORES[v as usize]); });
+            if was != self.before_undithered && self.split == 0.0 { self.split = 0.5; }
+            ui.weak("Light");
+            ComboBox::from_id_salt("light").selected_text(&LIGHTS[self.light]["name"]).width(130.0).show_ui(ui, |ui| for (i, l) in LIGHTS.iter().enumerate() { ui.selectable_value(&mut self.light, i, &l["name"]); });
+        });
+        if self.light > 0 { ui.weak(&LIGHTS[self.light]["note"]); }
         self.map_view(ui);
         ui.collapsing("Original picture", |ui| {
             if self.state.settings.fit == Fit::Crop { ui.weak("Drag to move, scroll to zoom."); }
@@ -757,12 +813,14 @@ impl App {
 
     fn map_view(&mut self, ui: &mut Ui) {
         self.hover.clear();
+        if self.before_undithered && self.build_at.is_none() && self.made.is_some() { self.start_undithered(&ui.ctx().clone()); }
         let shape = self.made.as_ref().map_or(1.0, |m| m.height as f32 / m.width as f32);
         const EDGE: f32 = 10.0;
         let room = ui.available_width() - 14.0 - 2.0 * EDGE;
         let window = ui.ctx().content_rect().height();
         let tall = (window - 300.0).max(window * 0.6);
         let on_wall = self.state.settings.wall;
+        let [light, wall_light] = [&LIGHTS[self.light]["map"], &LIGHTS[self.light]["wall"]].map(|c| Color32::from_hex(c).unwrap());
         let around = if on_wall { vec2(room * 0.14, tall * 0.11) } else { Vec2::ZERO };
         let width = whole_map_width(room - 2.0 * around.x, tall - 2.0 * around.y, shape);
         let size = vec2(width, width * shape) * self.preview_zoom;
@@ -775,7 +833,7 @@ impl App {
                 // One map covers one block, as in the game. Very small ones are drawn bigger, or there would be thousands.
                 let mut block = size.x * MAP as f32 / self.made.as_ref().map_or(MAP, |m| m.width) as f32;
                 while block < 24.0 { block *= 2.0; }
-                tiles(ui, &self.wall, all, rect.min, block);
+                tiles(ui, &self.wall, all, rect.min, block, wall_light);
                 ui.painter().add(Shadow { offset: [0, 6], blur: 16, spread: 6, color: Color32::from_black_alpha(130) }.as_shape(rect, 0));
                 ui.painter().rect_filled(rect.expand(5.0), 0.0, Color32::from_rgb(0x5d, 0x40, 0x23));
                 ui.painter().rect_filled(rect.expand(3.0), 0.0, Color32::from_rgb(0x8a, 0x62, 0x38));
@@ -783,10 +841,7 @@ impl App {
             empty_background(ui, rect);
             let Some(made) = &self.made else { return };
             let scale = size.x / made.width as f32;
-            for (texture, [x, y, w, h]) in &self.preview {
-                let part = Rect::from_min_size(rect.min + vec2(*x as f32, *y as f32) * scale, vec2(*w as f32, *h as f32) * scale);
-                if ui.is_rect_visible(part) { ui.painter().image(texture.id(), part, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE); }
-            }
+            paint_map(ui, &self.preview, rect.min, scale, light);
             let lines = |every: usize, stroke: Stroke| {
                 for x in (0..=made.width).step_by(every) { ui.painter().vline(rect.min.x + x as f32 * scale, rect.y_range(), stroke); }
                 for y in (0..=made.height).step_by(every) { ui.painter().hline(rect.x_range(), rect.min.y + y as f32 * scale, stroke); }
@@ -802,7 +857,10 @@ impl App {
                 };
                 self.hover = format!("Column {}, row {}: {what}", x + 1, z + 1);
             }
-            if let Some(original) = &self.original { before_after(ui, rect, original, &mut self.split); }
+            before_after(ui, rect, &mut self.split, |ui| {
+                if self.before_undithered { paint_map(ui, &self.undithered, rect.min, scale, light); }
+                else if let Some(original) = &self.original { ui.painter().image(original.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), light); }
+            });
         })); });
     }
 
@@ -872,6 +930,90 @@ impl App {
         }));
     }
 
+    // ---- Sections ----
+
+    /// The whole map with the finished sections covered, and the chosen section block by block.
+    fn sections(&mut self, ui: &mut Ui) {
+        let Some(made) = self.made.clone() else { return };
+        let Some(build) = &made.build else { return };
+        let (across, down) = (made.width / SECTION, made.height / SECTION);
+        let count = across * down;
+        if self.section >= count { self.section = 0; }
+        ui.heading("Build one section at a time");
+        ui.label("A section is 16 × 16 blocks, the size of a chunk, seen from above. Click the map to choose one. These ticks are separate from the ones in the materials list.");
+        ui.horizontal_wrapped(|ui| {
+            let (mut column, mut row) = (self.section % across + 1, self.section / across + 1);
+            ui.label("Section column");
+            ui.add(DragValue::new(&mut column).range(1..=across));
+            ui.label("Row");
+            ui.add(DragValue::new(&mut row).range(1..=down));
+            self.section = (row - 1) * across + column - 1;
+            let mut finished = self.state.finished.contains(&self.section);
+            if ui.checkbox(&mut finished, "Finished").changed() {
+                if finished { self.state.finished.insert(self.section); } else { self.state.finished.remove(&self.section); }
+                self.state.finished_build = fingerprint(build);
+                self.sections_cleared = false;
+            }
+            let next = (1..=count).map(|i| (self.section + i) % count).find(|s| !self.state.finished.contains(s));
+            if ui.add_enabled(next.is_some(), Button::new("Next unfinished")).blocky().clicked() { self.section = next.unwrap_or(0); }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} of {} sections finished.", thousands(self.state.finished.len() as u64), thousands(count as u64)));
+            if self.sections_cleared { ui.label(RichText::new(CLEARED).color(ui.visuals().error_fg_color).strong()); }
+        });
+        let (column, row) = (self.section % across, self.section / across);
+        let [x0, y0, z0] = guide(self.state.place, made.width / MAP, made.height / MAP, build.size[1] as i32).spots[0].file;
+        let (left, top) = (x0 + (column * SECTION) as i32, z0 + 1 + (row * SECTION) as i32);
+        let north = if row == 0 { format!(" The first row here, at Z {z0}, is the extra north row.") } else { String::new() };
+        ui.label(format!("This section covers X {left} to {}, Z {top} to {}.{north}", left + 15, top + 15));
+
+        let mut spot = "Point at a block to see its name and place.".to_owned();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(16.0, 8.0);
+            let side = ui.available_width().min(290.0);
+            let shape = down as f32 / across as f32;
+            let width = whole_map_width(side, side, shape);
+            let (map, click) = ui.allocate_exact_size(vec2(width, width * shape), Sense::click());
+            let cell = width / across as f32;
+            if let Some(at) = click.interact_pointer_pos().filter(|_| click.clicked()) {
+                let [x, z] = [(at.x - map.left(), across), (at.y - map.top(), down)].map(|(v, most)| ((v / cell).max(0.0) as usize).min(most - 1));
+                self.section = z * across + x;
+            }
+            let area = |s: usize| Rect::from_min_size(map.min + vec2((s % across) as f32, (s / across) as f32) * cell, Vec2::splat(cell));
+            empty_background(ui, map);
+            paint_map(ui, &self.preview, map.min, width / made.width as f32, Color32::WHITE);
+            for s in &self.state.finished { ui.painter().rect_filled(area(*s), 0.0, Color32::from_rgba_unmultiplied(0x2f, 0x9e, 0x6b, 0xcc)); }
+            ui.painter().rect_stroke(area(self.section), 0.0, Stroke::new(4.0_f32, Color32::BLACK), StrokeKind::Outside);
+            ui.painter().rect_stroke(area(self.section), 0.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Outside);
+            click.on_hover_cursor(CursorIcon::PointingHand);
+
+            // The extra north row is on top of the first sections.
+            let first = if row == 0 { 0 } else { row * SECTION + 1 };
+            let rows = (row + 1) * SECTION + 1 - first;
+            let cell = side / SECTION as f32;
+            let (view, hover) = ui.allocate_exact_size(vec2(side, cell * rows as f32), Sense::hover());
+            for (z, x) in (0..rows * SECTION).map(|i| (i / SECTION, i % SECTION)) {
+                let place = Rect::from_min_size(view.min + vec2(x as f32, z as f32) * cell, Vec2::splat(cell - 1.0));
+                let (x, z) = (column * SECTION + x, first + z);
+                let block = &made.tops[z * made.width + x];
+                if block.y < 0 { ui.painter().rect_filled(place, 0.0, ui.visuals().faint_bg_color); continue; }
+                let id = &build.palette[block.block as usize].id;
+                self.paint_icon(ui, place, id);
+                if hover.hover_pos().is_some_and(|p| place.contains(p)) { spot = format!("{}: X {}, Y {}, Z {}", name_of(id), x0 + x as i32, y0 + block.y as i32, z0 + z as i32); }
+            }
+        });
+        ui.label(RichText::new(spot).color(quiet(ui.visuals())));
+
+        ui.add_space(4.0);
+        ui.strong("Blocks for this section");
+        if self.section_parts.as_ref().is_none_or(|(s, _)| *s != self.section) { self.section_parts = Some((self.section, section_parts(build, self.section))); }
+        ui.horizontal_wrapped(|ui| for p in &self.section_parts.as_ref().unwrap().1 {
+            let (place, _) = ui.allocate_exact_size(vec2(ui.max_rect().width().min(330.0), 24.0), Sense::hover());
+            self.paint_icon(ui, Rect::from_min_size(place.min + vec2(0.0, 1.0), Vec2::splat(22.0)), &p.id);
+            ui.painter().text(place.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("{}: {} ({})", name_of(&p.id), p.count, amount(p)), FontId::proportional(14.0), ui.visuals().text_color());
+        });
+    }
+
     // ---- Materials ----
 
     fn materials(&mut self, ui: &mut Ui) {
@@ -910,28 +1052,35 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add(text_field(&mut self.parts_search).hint_text("Search materials").desired_width(130.0));
             let on = !parts.is_empty();
-            let text = |s: &Self| parts.iter().map(|p| format!("[{}] {}: {} ({})\r\n", if ticked(s, p) { "x" } else { " " }, name_of(&p.id), p.count, amount(p))).collect::<String>();
+            let text = |s: &Self| parts.iter().map(|p| format!("[{}] {}: {} ({}), {}\r\n", if ticked(s, p) { "x" } else { " " }, name_of(&p.id), p.count, amount(p), chests(std::slice::from_ref(p)))).collect::<String>() + &format!("Total: {}\r\n", chests(&parts));
             if ui.add_enabled(on, Button::new("Copy")).blocky().clicked() { ui.ctx().copy_text(text(self)); self.status = "Copied the materials list.".into(); }
             if ui.add_enabled(on, Button::new("TXT")).blocky().clicked() { let t = text(self); self.save_text(&format!("{base}_materials.txt"), &t); }
             if ui.add_enabled(on, Button::new("CSV")).blocky().clicked() {
-                let mut t = String::from("Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected\r\n");
+                let mut t = String::from("Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected,Slots,Chests,Double chests\r\n");
+                let chests = |parts: &[Part]| storage(parts).map(|n| n.to_string()).join(",");
                 for p in &parts {
                     let stacks = p.count as f64 / p.stack as f64;
-                    t += &format!("{},minecraft:{},{},{},{stacks:.2},{:.2},{}\r\n", name_of(&p.id), p.id, p.count, p.stack, stacks / 27.0, if ticked(self, p) { "yes" } else { "no" });
+                    t += &format!("{},minecraft:{},{},{},{stacks:.2},{:.2},{},{}\r\n", name_of(&p.id), p.id, p.count, p.stack, stacks / 27.0, if ticked(self, p) { "yes" } else { "no" }, chests(std::slice::from_ref(p)));
                 }
+                t += &format!("Total,,{},,,,,{}\r\n", parts.iter().map(|p| p.count as u64).sum::<u64>(), chests(&parts));
                 self.save_text(&format!("{base}_materials.csv"), &t);
             }
             if ui.add_enabled(on, Button::new("Untick all")).blocky().clicked() { self.state.ticked.clear(); }
         });
-        ui.weak(match self.scope {
-            _ if parts.is_empty() => "Nothing to build yet.".into(),
-            Scope::Most => "The most of each block that any single map needs.".into(),
+        let said = match self.scope {
+            Scope::Most => "The most of each block that any single map needs".into(),
             scope => format!("{} blocks of {} kinds, {}", thousands(parts.iter().map(|p| p.count as u64).sum()), parts.len(), if scope == Scope::Whole { "with the north row and support blocks" } else { "with its own north row; next to a map above, that row is already built" }),
+        };
+        ui.weak(if parts.is_empty() { "Nothing to build yet.".into() } else { format!("{said}. All together: {}.", chests(&parts)) });
+        let shape = made.as_ref().filter(|m| m.build.is_some()).map(|m| m.height as f32 / m.width as f32);
+        let progress = shape.map(|shape| {
+            let width = whole_map_width(ui.available_width(), ui.ctx().content_rect().height() * 0.38, shape);
+            ui.allocate_exact_size(vec2(ui.available_width(), width * shape + 34.0), Sense::hover()).0
         });
         let words = self.parts_search.trim().to_lowercase();
-        let name_width = (ui.available_width() - 215.0).max(130.0); // the numbers need the rest
-        ScrollArea::horizontal().id_salt("parts").auto_shrink([false, true]).show(ui, |ui| Grid::new("parts").striped(true).num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
-            for (text, key) in [("Block", Some(Sort::Name)), ("Amount", Some(Sort::Count)), ("Stacks", Some(Sort::Stacks)), ("Shulkers", None)] {
+        let name_width = (ui.available_width() - 345.0).max(115.0); // the numbers need the rest
+        ScrollArea::horizontal().id_salt("parts").auto_shrink([false, true]).show(ui, |ui| Grid::new("parts").striped(true).num_columns(5).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
+            for (text, key) in [("Block", Some(Sort::Name)), ("Amount", Some(Sort::Count)), ("Stacks", Some(Sort::Stacks)), ("Shulkers", None), ("Chests (double)", None)] {
                 let Some(key) = key else { ui.strong(text); continue };
                 let arrow = if by != key { "" } else if down { " ⏷" } else { " ⏶" };
                 if ui.add(Button::new(RichText::new(format!("{text}{arrow}")).strong()).frame(false)).on_hover_text("Sort").clicked() { self.sort = (key, if by == key { !down } else { key != Sort::Name }); }
@@ -955,9 +1104,30 @@ impl App {
                 ui.label(thousands(p.count as u64));
                 ui.label(amount(p));
                 ui.label(format!("{:.2}", p.count as f64 / p.stack as f64 / 27.0));
+                let [_, single, double] = storage(std::slice::from_ref(p));
+                ui.label(format!("{single} ({double})")).on_hover_text("Chests, and double chests in brackets");
                 ui.end_row();
             }
         }));
+        if let (Some(place), Some(made)) = (progress, &made) { self.progress_picture(ui, place, made); }
+    }
+
+    /// The whole map with only the ticked blocks, whatever the list shows. It stays in sight while the list scrolls.
+    fn progress_picture(&mut self, ui: &mut Ui, place: Rect, made: &Made) {
+        let Some(build) = &made.build else { return };
+        if self.progress.as_ref().is_none_or(|(_, ticks)| *ticks != self.state.ticked) {
+            self.progress = Some((map_tiles(ui.ctx(), &progress_colors(build, &made.colors, &made.tops, &self.state.ticked), made.width), self.state.ticked.clone()));
+        }
+        let down = (ui.clip_rect().top() - place.top()).min(ui.min_rect().bottom() - place.bottom()).max(0.0);
+        let place = place.translate(vec2(0.0, down));
+        ui.interact(place, Id::new("progress"), Sense::click()); // the list under it must not get the clicks
+        ui.painter().rect_filled(place.expand2(vec2(3.0, 0.0)), 0.0, ui.visuals().panel_fill);
+        let text = ui.painter().text(place.min + vec2(0.0, 5.0), Align2::LEFT_TOP, "Progress", FontId::proportional(15.0), ui.visuals().strong_text_color());
+        ui.painter().text(text.right_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "Tick a block to fill in its spots.", FontId::proportional(13.0), quiet(ui.visuals()));
+        let height = place.height() - 34.0;
+        let map = Rect::from_min_size(place.min + vec2(0.0, 28.0), vec2(height * made.width as f32 / made.height as f32, height));
+        empty_background(ui, map);
+        paint_map(ui, &self.progress.as_ref().unwrap().0, map.min, map.width() / made.width as f32, Color32::WHITE);
     }
 
     fn header(&mut self, ui: &mut Ui, wide: bool) {
@@ -1015,7 +1185,7 @@ impl App {
 
         ui.painter().rect_filled(ctx.content_rect(), 0.0, color(ui.visuals(), 0xe3e8e1, 0x121614));
         let wide = ctx.content_rect().width() >= 1100.0;
-        tiles(ui, &self.paper, ctx.content_rect(), Pos2::ZERO, 64.0);
+        tiles(ui, &self.paper, ctx.content_rect(), Pos2::ZERO, 64.0, Color32::WHITE);
         let card = card(ui.visuals());
         let bar = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(16, 9));
         Panel::top("header").frame(bar).show_inside(ui, |ui| self.header(ui, wide));
@@ -1084,20 +1254,20 @@ fn drawing(ctx: &Context, drawing: Drawing, alpha: u8) -> TextureHandle {
     ctx.load_texture("drawing", image, TextureOptions::NEAREST)
 }
 /// Covers the visible part of an area with copies of a drawing, one of them starting at `from`.
-fn tiles(ui: &Ui, texture: &TextureHandle, area: Rect, from: Pos2, side: f32) {
+fn tiles(ui: &Ui, texture: &TextureHandle, area: Rect, from: Pos2, side: f32, tint: Color32) {
     let seen = area.intersect(ui.clip_rect());
     if !seen.is_positive() { return; }
     let nth = |v: f32| (v / side).floor() as i32;
     let mut mesh = Mesh::with_texture(texture.id());
     for y in nth(seen.top() - from.y)..=nth(seen.bottom() - from.y) {
         for x in nth(seen.left() - from.x)..=nth(seen.right() - from.x) {
-            mesh.add_rect_with_uv(Rect::from_min_size(from + vec2(x as f32, y as f32) * side, Vec2::splat(side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            mesh.add_rect_with_uv(Rect::from_min_size(from + vec2(x as f32, y as f32) * side, Vec2::splat(side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         }
     }
     ui.painter().with_clip_rect(seen).add(mesh);
 }
 /// The original over the left part of the map, up to a line that can be dragged or moved with the arrow keys.
-fn before_after(ui: &mut Ui, map: Rect, original: &TextureHandle, split: &mut f32) {
+fn before_after(ui: &mut Ui, map: Rect, split: &mut f32, paint: impl FnOnce(&Ui)) {
     let line_at = |split: f32| map.left() + map.width() * split;
     let handle = ui.interact(Rect::from_center_size(pos2(line_at(*split), map.center().y), vec2(32.0, map.height())), Id::new("split"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
     if handle.clicked() || handle.dragged() { handle.request_focus(); }
@@ -1111,7 +1281,7 @@ fn before_after(ui: &mut Ui, map: Rect, original: &TextureHandle, split: &mut f3
     if *split > 0.0 {
         let covered = Rect::from_min_max(map.min, pos2(x, map.bottom()));
         empty_background(ui, covered);
-        ui.painter().image(original.id(), covered, Rect::from_min_max(pos2(0.0, 0.0), pos2(*split, 1.0)), Color32::WHITE);
+        ui.scope(|ui| { ui.shrink_clip_rect(covered); paint(ui); });
     }
     let seen = map.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(seen);
@@ -1188,9 +1358,21 @@ fn picture_button(ui: &mut Ui, texture: &TextureHandle, size: Vec2, name: &str, 
     r
 }
 /// Part of a finished map as the game shows it: x, y, width, height.
-fn map_texture(ctx: &Context, made: &Made, [x, y, w, h]: [usize; 4]) -> TextureHandle {
+/// A map as textures, each with its place on the map: x, y, width, height.
+type MapTiles = Vec<(TextureHandle, [usize; 4])>;
+fn map_tiles(ctx: &Context, colors: &[u8], width: usize) -> MapTiles {
+    let height = colors.len() / width;
+    (0..height).step_by(TILE).flat_map(|y| (0..width).step_by(TILE).map(move |x| [x, y, TILE.min(width - x), TILE.min(height - y)])).map(|at| (map_texture(ctx, colors, width, at), at)).collect()
+}
+fn paint_map(ui: &Ui, map: &MapTiles, corner: Pos2, scale: f32, light: Color32) {
+    for (texture, [x, y, w, h]) in map {
+        let part = Rect::from_min_size(corner + vec2(*x as f32, *y as f32) * scale, vec2(*w as f32, *h as f32) * scale);
+        if ui.is_rect_visible(part) { ui.painter().image(texture.id(), part, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), light); }
+    }
+}
+fn map_texture(ctx: &Context, colors: &[u8], width: usize, [x, y, w, h]: [usize; 4]) -> TextureHandle {
     let table: Vec<Color32> = (0..COLORS as u8 * 4).map(|c| { let [r, g, b] = rgb_of(c); if c < 4 { Color32::TRANSPARENT } else { Color32::from_rgb(r, g, b) } }).collect();
-    let pixels = (y..y + h).flat_map(|row| made.colors[row * made.width + x..][..w].iter().map(|c| table[*c as usize])).collect();
+    let pixels = (y..y + h).flat_map(|row| colors[row * width + x..][..w].iter().map(|c| table[*c as usize])).collect();
     ctx.load_texture("map", ColorImage::new([w, h], pixels), TextureOptions { minification: TextureFilter::Linear, ..TextureOptions::NEAREST })
 }
 fn empty_background(ui: &Ui, rect: Rect) {
@@ -1203,6 +1385,12 @@ fn thousands(n: u64) -> String {
 }
 fn amount(p: &Part) -> String {
     match (p.count / p.stack, p.count % p.stack) { (0, rest) => rest.to_string(), (stacks, 0) => format!("{stacks} × {}", p.stack), (stacks, rest) => format!("{stacks} × {} + {rest}", p.stack) }
+}
+
+fn chests(parts: &[Part]) -> String {
+    let some = |n: u32, name: &str| format!("{} {name}{}", thousands(n as u64), if n == 1 { "" } else { "s" });
+    let [slots, single, double] = storage(parts);
+    format!("{} = {} or {}", some(slots, "slot"), some(single, "chest"), some(double, "double chest"))
 }
 
 /// Real textures from last time: 1024 bytes per icon after its name.

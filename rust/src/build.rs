@@ -1,6 +1,7 @@
 //! Turns picked colors into blocks, and blocks back into a map. Same rules as ../../javascript/src/build.ts and guide.ts.
 use crate::data::{Block, WORLD_HEIGHT};
 use crate::quantize::{quantize, Dither, Match, Picked, Pixels, QuantizeOptions, Stair};
+use std::collections::BTreeSet;
 
 pub const MAP: usize = 128;
 
@@ -128,6 +129,12 @@ pub fn map_colors(build: &Build, tops: &[Top]) -> Vec<u8> {
     }).collect()
 }
 
+/// The map with only the ticked blocks filled in; every other spot stays empty (0).
+pub fn progress_colors(build: &Build, colors: &[u8], tops: &[Top], ticked: &BTreeSet<String>) -> Vec<u8> {
+    let done: Vec<bool> = build.palette.iter().map(|b| ticked.contains(&b.id)).collect();
+    colors.iter().zip(&tops[build.size[0]..]).map(|(color, top)| if top.y >= 0 && done[top.block as usize] { *color } else { 0 }).collect()
+}
+
 /// Colors for a map file only: all four shades of all colors, which blocks cannot make.
 pub fn file_only_colors(img: &Pixels, colors: &[u8], o: BuildOptions) -> Vec<u8> {
     let Picked { pick, shade } = quantize(img, colors, o.quantize(0));
@@ -154,6 +161,54 @@ pub struct Parts {
     pub maps: Vec<Vec<Part>>,
 }
 
+/// Slots, chests and double chests for a list: a part stack takes a whole slot, and a chest has 27.
+pub fn storage(parts: &[Part]) -> [u32; 3] {
+    let slots = parts.iter().map(|p| p.count.div_ceil(p.stack)).sum::<u32>();
+    [slots, slots.div_ceil(27), slots.div_ceil(54)]
+}
+
+/// Above this a build counts as tall: a lot of climbing and long falls.
+const TALL: usize = 100;
+/// What to say about the height, and whether it is a warning.
+pub fn height_note(high: usize, stair: Stair) -> (String, bool) {
+    let text = format!("This build is {high} block{} high.", if high == 1 { "" } else { "s" });
+    if high <= TALL { return (text, false); }
+    let valley = if stair == Stair::Classic { "\"On (valley)\", " } else { "" };
+    (format!("{text} That is tall, so expect a lot of climbing. To make it lower, choose {valley}a lower \"Max height\" under More settings, or \"Off (flat)\"."), true)
+}
+
+fn to_parts(build: &Build, counts: &[u32]) -> Vec<Part> {
+    let mut parts: Vec<Part> = vec![];
+    for (b, &count) in build.palette.iter().zip(counts).filter(|(_, n)| **n > 0) {
+        match parts.iter_mut().find(|p| p.id == b.id) {
+            Some(p) => p.count += count,
+            None => parts.push(Part { id: b.id.clone(), color: b.color, stack: b.stack, count }),
+        }
+    }
+    parts.sort_by_key(|p| std::cmp::Reverse(p.count));
+    parts
+}
+
+/// Width and length of a section, the same as a chunk.
+pub const SECTION: usize = 16;
+/// What one section needs. Sections go row by row; the extra north row belongs to the top ones.
+pub fn section_parts(build: &Build, section: usize) -> Vec<Part> {
+    let mut counts = vec![0u32; build.palette.len()];
+    for b in &build.blocks {
+        let row = (b.z as usize).saturating_sub(1) / SECTION;
+        if row * (build.size[0] / SECTION) + b.x as usize / SECTION == section { counts[b.block as usize] += 1; }
+    }
+    to_parts(build, &counts)
+}
+
+/// A number that tells builds apart (FNV-1a), the same in both apps.
+pub fn fingerprint(build: &Build) -> u32 {
+    let sizes = build.size.iter().map(|n| *n as u32);
+    let names = build.palette.iter().flat_map(|b| b.id.bytes().map(u32::from));
+    let blocks = build.blocks.iter().flat_map(|b| [b.x, b.y, b.z, b.block].map(u32::from));
+    sizes.chain(names).chain(blocks).fold(0x811c_9dc5, |hash, n| (hash ^ n).wrapping_mul(0x0100_0193))
+}
+
 pub fn parts_lists(build: &Build) -> Parts {
     let [w, _, d] = build.size;
     let (columns, rows, kinds) = (w.div_ceil(MAP), (d - 1).div_ceil(MAP), build.palette.len());
@@ -165,18 +220,7 @@ pub fn parts_lists(build: &Build) -> Parts {
         if z.is_multiple_of(MAP) && z / MAP < rows { maps[(z / MAP * columns + column) * kinds + p] += 1; } // north row of the map below
         if z > 0 { maps[((z - 1) / MAP * columns + column) * kinds + p] += 1; }
     }
-    let to_parts = |counts: &[u32]| {
-        let mut parts: Vec<Part> = vec![];
-        for (b, &count) in build.palette.iter().zip(counts).filter(|(_, n)| **n > 0) {
-            match parts.iter_mut().find(|p| p.id == b.id) {
-                Some(p) => p.count += count,
-                None => parts.push(Part { id: b.id.clone(), color: b.color, stack: b.stack, count }),
-            }
-        }
-        parts.sort_by_key(|p| std::cmp::Reverse(p.count));
-        parts
-    };
-    Parts { whole: to_parts(&whole), maps: maps.chunks(kinds).map(to_parts).collect() }
+    Parts { whole: to_parts(build, &whole), maps: maps.chunks(kinds).map(|c| to_parts(build, c)).collect() }
 }
 
 pub const WORLD_BOTTOM: i32 = -64;

@@ -135,7 +135,7 @@ pub fn resolve_support(v: &'static Version, id: &str, banned: &[String]) -> Resu
         .ok_or_else(|| "Every block that can be used as support is on the never-use list.".into())
 }
 
-pub const PRESETS: [&str; 6] = ["Everything", "None", "Carpet only", "Wool only", "Wool + carpet", "Cheap survival"];
+pub const PRESETS: [&str; 8] = ["Everything", "None", "Carpet only", "Wool only", "Wool + carpet", "Cheap survival", "Survival friendly", "No gravity blocks"];
 
 /// The block choices of a built-in preset, and its support block.
 pub fn preset(v: &'static Version, name: &str) -> (Choices, &'static str) {
@@ -150,6 +150,10 @@ pub fn preset(v: &'static Version, name: &str) -> (Choices, &'static str) {
         // Wool and carpet share the same 16 colors, so together means carpet on top of wool.
         "Wool + carpet" => (only(&|id| id.ends_with("_carpet")), "white_wool"),
         "Cheap survival" => (only(&|id| !expensive(id)), "cobblestone"),
+        // The block list holds nothing that is creative only. Pale oak and pale moss were still an experiment before 1.21.4.
+        "Survival friendly" => (only(&|id| v.id != "1.21.3" || !id.contains("pale_")), "cobblestone"),
+        // Not by `kind`: 2 also covers blocks that only pop off, such as carpet.
+        "No gravity blocks" => (only(&|id| !matches!(id, "sand" | "red_sand" | "gravel") && !id.ends_with("_concrete_powder")), "cobblestone"),
         _ => (Choices::new(), "cobblestone"),
     }
 }
