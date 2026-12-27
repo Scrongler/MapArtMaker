@@ -83,8 +83,11 @@
             <button type="button" id="zoom-out" aria-label="Make preview smaller">−</button>
             <button type="button" id="zoom-in" aria-label="Make preview bigger">+</button>
             <span id="hover"></span>
-            <span id="split-hint" class="note">Drag the white line to see the original</span>
+            <label class="note">Before <select id="before-what" autocomplete="off"><option value="original">Original</option><option value="none">No dithering</option></select></label>
+            <label class="note">Light <select id="light" autocomplete="off"></select></label>
+            <span id="split-hint" class="note">Drag the white line to compare</span>
           </figcaption>
+          <p id="light-note" class="note" hidden></p>
           <div id="view" tabindex="0" role="group" aria-label="Map preview, scroll or drag to move">
             <div id="wall">
               <div id="sheet">
@@ -93,7 +96,8 @@
                 <div id="map-lines" hidden></div>
                 <div id="before-box">
                   <canvas id="before" aria-hidden="true"></canvas>
-                  <input id="split" type="range" min="0" max="100" step="0.5" value="0" autocomplete="off" aria-label="How much of the original to show over the map" />
+                  <div id="light-over"></div>
+                  <input id="split" type="range" min="0" max="100" step="0.5" value="0" autocomplete="off" aria-label="How much of the before picture to show over the map" />
                 </div>
               </div>
             </div>
@@ -125,6 +129,7 @@
               <option value="full">All 4 shades (map files only)</option>
             </select>
           </label>
+          <p id="height-note" class="note" hidden></p>
           <p class="note" data-when="stair=full">Not buildable with blocks. Works only as a map file on a server or world you control.</p>
           <label>Dithering
             <select name="dither">
@@ -137,6 +142,7 @@
               <option value="bayer4">Ordered 4×4</option>
             </select>
           </label>
+          <label data-when="dither=floyd,atkinson,burkes,sierra,bayer2,bayer4">Dither strength <input name="strength" type="range" min="0" max="100" value="100" /></label>
           <label>Show on a wall <input name="wall" type="checkbox" /></label>
           <details>
           <summary>More settings</summary>
@@ -152,7 +158,6 @@
           <label>Block to add <select name="support"></select></label>
           <h3>Colors</h3>
           <label>Color matching <select name="match"><option value="oklab">Oklab</option><option value="cielab">CIELAB</option><option value="rgb">RGB</option></select></label>
-          <label>Dither strength <input name="strength" type="range" min="0" max="100" value="100" /></label>
           <label>Brightness <input name="brightness" type="range" min="-100" max="100" value="0" /></label>
           <label>Contrast <input name="contrast" type="range" min="-100" max="100" value="0" /></label>
           <label>Saturation <input name="saturation" type="range" min="-100" max="100" value="0" /></label>
@@ -184,12 +189,36 @@
           <button type="button" id="parts-untick" disabled>Untick all</button>
         </div>
         <p id="total" class="note">Appears when a picture is loaded.</p>
+        <figure id="progress-box" hidden>
+          <figcaption>Progress <span class="note">Tick a block to fill in its spots.</span></figcaption>
+          <canvas id="progress" role="img" aria-label="The whole map with only the ticked blocks filled in"></canvas>
+        </figure>
+        <div class="wide">
         <table>
           <thead>
-            <tr id="parts-head"><th scope="col"><button type="button" data-sort="name">Block</button></th><th scope="col" aria-sort="descending"><button type="button" data-sort="count">Amount</button></th><th scope="col"><button type="button" data-sort="stacks">Stacks</button></th><th scope="col">Shulkers</th></tr>
+            <tr id="parts-head"><th scope="col"><button type="button" data-sort="name">Block</button></th><th scope="col" aria-sort="descending"><button type="button" data-sort="count">Amount</button></th><th scope="col"><button type="button" data-sort="stacks">Stacks</button></th><th scope="col">Shulkers</th><th scope="col" title="Chests, and double chests in brackets">Chests (double)</th></tr>
           </thead>
           <tbody id="parts"></tbody>
         </table>
+        </div>
+      </section>
+      <section id="sections" class="guide" aria-labelledby="sections-title" hidden>
+        <h2 id="sections-title">Build one section at a time</h2>
+        <p>A section is 16 × 16 blocks, the size of a chunk, seen from above. Click the map to choose one. These ticks are separate from the ones in the materials list.</p>
+        <div class="bar">
+          <label>Section column <input id="section-x" type="number" min="1" value="1" /></label>
+          <label>Row <input id="section-z" type="number" min="1" value="1" /></label>
+          <label><input id="section-done" type="checkbox" /> Finished</label>
+          <button id="section-next" type="button">Next unfinished</button>
+        </div>
+        <p role="status"><span id="section-count"></span> <span id="section-cleared" class="warning"></span></p>
+        <p id="section-place"></p>
+        <div id="section-pictures">
+          <div id="section-pick"><canvas id="section-map" role="img" aria-label="The whole map, with the finished sections covered in green"></canvas><canvas id="section-marks" aria-hidden="true"></canvas><span id="section-here"></span></div>
+          <div><div id="section-view" role="img" aria-label="The chosen section from above, block by block"></div><p id="section-spot" class="note"></p></div>
+        </div>
+        <h3>Blocks for this section</h3>
+        <ul id="section-parts"></ul>
       </section>
       <section id="guide" class="guide" aria-labelledby="guide-title" hidden>
         <h2 id="guide-title">Build guide</h2>
