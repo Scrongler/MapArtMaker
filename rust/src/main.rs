@@ -530,7 +530,7 @@ impl App {
         for c in 1..COLORS {
             let blocks: Vec<&Block> = version.blocks.iter().filter(|b| b.color as usize == c && name_of(&b.id).to_lowercase().contains(&words)).collect();
             if blocks.is_empty() && !(c == WATER && words.is_empty()) { continue; }
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 7.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
                 for s in 0..3u8 {
@@ -539,11 +539,14 @@ impl App {
                     ui.painter().rect_filled(part, 0.0, Color32::from_rgb(r, g, b));
                 }
                 if c == WATER { ui.weak("Water is left out: it flows away."); return; }
-                if self.choice(ui, None, chosen[c].is_none(), false) { picked = Some((c, None)); }
-                for b in blocks {
-                    let banned = self.state.banned.contains(&b.id);
-                    if self.choice(ui, Some(&b.id), chosen[c] == Some(b), banned) { picked = Some((c, Some(b.id.clone()))); }
-                }
+                // Its own area, so long rows wrap beside the shades and not under them.
+                ui.horizontal_wrapped(|ui| {
+                    if self.choice(ui, None, chosen[c].is_none(), false) { picked = Some((c, None)); }
+                    for b in blocks {
+                        let banned = self.state.banned.contains(&b.id);
+                        if self.choice(ui, Some(&b.id), chosen[c] == Some(b), banned) { picked = Some((c, Some(b.id.clone()))); }
+                    }
+                });
             });
         }
         if let Some((c, id)) = picked {
