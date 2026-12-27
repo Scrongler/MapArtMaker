@@ -2,7 +2,7 @@
 
 Turns a picture into Minecraft Java map art you can build. Your pictures never leave your computer.
 
-![The app with a finished map, the settings and the materials list](docs/javascript.png)
+![The app with the original picture on the left and the finished map on the right](docs/javascript.png)
 
 ## Download
 
@@ -21,9 +21,15 @@ Nothing is installed. The apps are not signed, so Windows may warn you the first
 - Works for Java 26.1 to 26.4.1 and every 1.21 release (1.21 to 1.21.11).
 - Saves `.litematic`, `.nbt`, map files (`.dat`) and a preview picture.
 - Flat or staircased builds, up to 256 maps at once, with a height limit if you want one.
-- Compares six dithering and color settings side by side.
-- Lists all materials, with stacks and shulker boxes, and lets you tick off what you have.
+- Shows how high the build gets, and warns you above 100 blocks.
+- Compares six dithering and color settings side by side, and shows live what the dither strength does.
+- Block presets, such as survival friendly and no gravity blocks. Save your own and share them as a file.
+- Lists all materials, with stacks, shulker boxes and chests. Tick a block and its spots fill in on a progress picture.
+- Shows the build one 16 × 16 section at a time, with the blocks it needs, and remembers which sections are finished.
+- Previews the map by day, at sunset, at night, by torch light and in a glow item frame.
 - Works out the coordinates to build at.
+
+![One section of the build, with its place on the map and the blocks it needs](docs/build.png)
 
 ## What is in this repository
 
