@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
-import { fileOnlyColors, makeBuild, MAP, mapColors, mapPart, partsLists, type Build, type BuildOptions, type Part } from '../src/build.ts';
+import { fileOnlyColors, fingerprint, heightNote, makeBuild, MAP, mapColors, mapPart, partsLists, progressColors, SECTION, sectionParts, storage, topBlocks, type Build, type BuildOptions, type Part } from '../src/build.ts';
 import { blocksOf, dataVersion, PRESETS, resolveChoices, resolveSupport, rgbOf, VERSIONS, type Version } from '../src/data.ts';
 import { litematic, mapDat, mapDatName, structureNbt } from '../src/export.ts';
+import LIGHTS from '../src/lights.json' with { type: 'json' };
 import { guide } from '../src/guide.ts';
 import { adjust, type PixelImage } from '../src/quantize.ts';
 import { zip } from '../src/zip.ts';
@@ -133,6 +134,19 @@ test('valley is the lowest build that gives the same colors', () => {
   assert.ok(total(build) < total(classic));
 });
 
+test('progress picture: ticked blocks fill in everywhere, the rest stays empty', () => {
+  const build = make(picture(MAP * 2, MAP, withHoles), { stair: 'classic', under: 'all' });
+  const colors = mapColors(build), { block } = topBlocks(build);
+  const progress = (ids: string[]) => progressColors(build, colors, block, new Set(ids));
+  same(progress([]), colors.map(() => 0), 'nothing ticked');
+  same(progress(build.palette.map((b) => b.id)), colors, 'everything ticked');
+  const one = build.palette[block[MAP * 2 * 5 + 7]];
+  same(progress([one.id]), colors.map((c) => (c >> 2 === one.color ? c : 0)), 'one ticked');
+  // Blocks that only hold up others, or only sit in the north row, change nothing.
+  const seen = new Set(Array.from(block.slice(MAP * 2)).filter((p) => p >= 0).map((p) => build.palette[p].id));
+  same(progress(build.palette.map((b) => b.id).filter((id) => !seen.has(id))), colors.map(() => 0), 'hidden blocks');
+});
+
 test('max height holds, down to the smallest value', () => {
   for (const stair of ['classic', 'valley'] as const) for (const maxHeight of [2, 3, 10]) for (const under of ['needed', 'all'] as const) {
     const h = make(picture(MAP, MAP, (_x, y) => [y * 2, y * 2, y * 2, 255]), { stair, maxHeight, under }, 'Carpet only').size[1];
@@ -164,6 +178,61 @@ test('presets use only what they promise', () => {
   assert.equal(ids('None').length, 0);
   assert.ok(ids('Cheap survival').length > 35);
   assert.ok(!ids('Cheap survival').some((id) => /gold|diamond|netherite|debris|emerald|lapis/.test(id)));
+  // The rule by name must agree with the game's own list of falling blocks, in every version.
+  for (const v of VERSIONS) {
+    const chosen = Object.values(PRESETS['No gravity blocks'].choices(v)).filter((id) => id !== null);
+    assert.ok(chosen.length > 55, v);
+    assert.ok(!chosen.some((id) => raws[v][id].falls), v);
+    const falling = blocksOf(v).filter((b) => raws[v][b.id].falls).map((b) => b.id);
+    assert.equal(falling.length, 19, v);
+    assert.ok(falling.every((id) => /^(red_)?sand$|^gravel$|_concrete_powder$/.test(id)), v);
+    assert.ok(!Object.values(PRESETS['Survival friendly'].choices(v)).some((id) => v === '1.21.3' && id?.includes('pale_')), v);
+  }
+});
+
+// The game's own sum for light, from its lightmap.fsh in 26.1. Block light is 0 to 15; the sky is always in full view.
+function gameLight(block: number, skyColor: number[], skyFactor: number): string {
+  const brightness = (level: number) => level / 15 / (4 - (3 * level) / 15), mix = (a: number, b: number, t: number) => a + (b - a) * t;
+  const white = 0.9 * (2 * block / 15 - 1) ** 2, tint = [255, 0xd8, 0x8c].map((c) => mix(c / 255, 1, white)); // #FFD88C
+  const lit = tint.map((t, i) => Math.min(1, 10 / 255 + skyColor[i] * skyFactor + t * brightness(block) * 1.4));
+  const top = Math.max(...lit), raised = (1 - (1 - top) ** 4) / top; // Brightness is at its default, halfway
+  return '#' + lit.map((c) => Math.round(mix(c, c * raised, 0.5) * 255).toString(16).padStart(2, '0')).join('');
+}
+
+test('the lights are what the game works out', () => {
+  // From the game's day.json: the sky fades from white at tick 11270 to #7A7AFF and 24% at 13140. Sunset is tick 12500.
+  const at = (tick: number) => Math.min(1, Math.max(0, (tick - 11270) / (13140 - 11270)));
+  const light = (tick: number, block: number) => gameLight(block, [122 / 255, 122 / 255, 1].map((c) => 1 + (c - 1) * at(tick)), 1 - 0.76 * at(tick));
+  const [now, day, sunset, night, torches, glow] = LIGHTS;
+  assert.deepEqual([now.map, now.wall], ['#ffffff', '#ffffff']);
+  assert.deepEqual([day.map, sunset.map, night.map, torches.map, glow.map], [light(6000, 0), light(12500, 0), light(18000, 0), light(18000, 10), light(18000, 13)]);
+  assert.deepEqual([day.wall, sunset.wall, night.wall, torches.wall, glow.wall], [day.map, sunset.map, night.map, torches.map, night.map]);
+});
+
+test('sections: together they are the whole build, and a changed build is noticed', () => {
+  const build = make(picture(MAP * 2, MAP, withHoles), { stair: 'classic', under: 'all' });
+  const across = (MAP * 2) / SECTION, sum = new Map<string, number>();
+  for (let s = 0; s < across * (MAP / SECTION); s++) for (const p of sectionParts(build, s)) sum.set(p.id, (sum.get(p.id) ?? 0) + p.count);
+  assert.deepEqual(sum, new Map(partsLists(build).whole.map((p) => [p.id, p.count])));
+  const last = make(picture(MAP, MAP, () => [90, 90, 90, 255]), {});
+  const total = (s: number) => sectionParts(last, s).reduce((n, p) => n + p.count, 0);
+  assert.deepEqual([total(0), total(7), total(8), total(63)], [17 * 16, 17 * 16, 16 * 16, 16 * 16]); // the north row is with the top ones
+  assert.equal(fingerprint(build), 1514754671); // the Rust test has the same number
+  const other = { ...build, blocks: build.blocks.slice() };
+  other.blocks[3] ^= 1;
+  assert.notEqual(fingerprint(other), fingerprint(build));
+});
+
+test('chests count whole slots, and only tall builds get a warning', () => {
+  const p = (count: number, stack = 64) => ({ count, stack });
+  assert.deepEqual(storage([p(64 * 27)]), { slots: 27, chests: 1, doubles: 1 });
+  assert.deepEqual(storage([p(64 * 27 + 1)]), { slots: 28, chests: 2, doubles: 1 });
+  assert.deepEqual(storage(Array(55).fill(p(1))), { slots: 55, chests: 3, doubles: 2 }); // 55 kinds, not one stack
+  assert.deepEqual(storage([p(17, 16)]), { slots: 2, chests: 1, doubles: 1 });
+  assert.deepEqual(heightNote(1, 'off'), { text: 'This build is 1 block high.', tall: false });
+  assert.equal(heightNote(100, 'classic').tall, false);
+  assert.match(heightNote(101, 'classic').text, /101 blocks high.*valley.*Max height.*flat/);
+  assert.doesNotMatch(heightNote(101, 'valley').text, /valley/);
 });
 
 test('every dithering type and color space works, and flat colors stay clean', () => {
