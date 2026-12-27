@@ -1,0 +1,67 @@
+//! The parts that have no fingerprint from the original app. Same checks as test/build.test.ts.
+use map_art_generator::{build::*, data::*, quantize::*};
+use std::collections::BTreeSet;
+
+fn build(columns: usize, stair: Stair, under_all: bool) -> Build {
+    let (width, height) = (columns * MAP, MAP);
+    let data = (0..height as i32).flat_map(|y| (0..width as i32).flat_map(move |x| [x * 3 % 256, y * 2 % 256, 90, if (x - 64).pow(2) + (y - 120).pow(2) < 900 || y < 3 { 0 } else { 255 }].map(|v| v as u8))).collect();
+    let v = &versions()[0];
+    let (choices, support) = preset(v, "Everything");
+    let blocks: Vec<&Block> = resolve_choices(v, &choices, &[]).into_iter().flatten().collect();
+    let options = BuildOptions { stair, matching: Match::Oklab, dither: Dither::Floyd, strength: 1.0, max_height: 384, under_all };
+    make_build(&Pixels { width, height, data }, &blocks, resolve_support(v, support, &[]).unwrap(), options).unwrap()
+}
+
+#[test]
+fn progress_picture_fills_in_ticked_blocks_only() {
+    let build = build(2, Stair::Classic, true);
+    let tops = top_blocks(&build);
+    let colors = map_colors(&build, &tops);
+    let progress = |ids: &mut dyn Iterator<Item = &String>| progress_colors(&build, &colors, &tops, &ids.cloned().collect());
+    let empty = vec![0; colors.len()];
+    let all = || build.palette.iter().map(|b| &b.id);
+    assert!(progress(&mut std::iter::empty()) == empty);
+    assert!(progress(&mut all()) == colors);
+    let one = &build.palette[tops[MAP * 2 * 5 + 7].block as usize];
+    assert!(progress(&mut std::iter::once(&one.id)) == colors.iter().map(|c| if c >> 2 == one.color { *c } else { 0 }).collect::<Vec<_>>());
+    // Blocks that only hold up others, or only sit in the north row, change nothing.
+    let seen: BTreeSet<&String> = tops[MAP * 2..].iter().filter(|t| t.y >= 0).map(|t| &build.palette[t.block as usize].id).collect();
+    assert!(progress(&mut all().filter(|id| !seen.contains(id))) == empty);
+}
+
+#[test]
+fn sections_add_up_and_a_changed_build_is_noticed() {
+    let mut build = build(2, Stair::Classic, true);
+    let mut sum = std::collections::BTreeMap::new();
+    for p in (0..MAP * 2 / SECTION * (MAP / SECTION)).flat_map(|s| section_parts(&build, s)) { *sum.entry(p.id).or_insert(0) += p.count; }
+    assert_eq!(sum, parts_lists(&build).whole.into_iter().map(|p| (p.id, p.count)).collect());
+    let north = |s| section_parts(&Build { blocks: build.blocks.iter().filter(|b| b.z == 0).copied().collect(), palette: build.palette.clone(), ..build }, s).len();
+    assert!(north(15) > 0 && north(16) == 0); // the north row is with the top ones
+    let number = fingerprint(&build);
+    assert_eq!(number, 1_514_754_671); // the JavaScript test has the same number
+    build.blocks[0].block ^= 1;
+    assert_ne!(fingerprint(&build), number);
+}
+
+#[test]
+fn new_presets_keep_their_promise() {
+    for v in versions() {
+        let chosen = |name| preset(v, name).0.into_values().flatten().collect::<Vec<String>>();
+        let steady = chosen("No gravity blocks");
+        // The JavaScript test checks these names against the game's own list of falling blocks.
+        assert!(steady.len() > 55 && !steady.iter().any(|id| ["sand", "red_sand", "gravel"].contains(&id.as_str()) || id.ends_with("_concrete_powder")), "{}", v.id);
+        assert!(v.id != "1.21.3" || !chosen("Survival friendly").iter().any(|id| id.contains("pale_")));
+    }
+}
+
+#[test]
+fn chests_count_whole_slots_and_only_tall_builds_get_a_warning() {
+    let p = |count, stack| Part { id: "stone".into(), color: 11, count, stack };
+    assert_eq!(storage(&[p(64 * 27, 64)]), [27, 1, 1]);
+    assert_eq!(storage(&[p(64 * 27 + 1, 64)]), [28, 2, 1]);
+    assert_eq!(storage(&(0..55).map(|_| p(1, 64)).collect::<Vec<_>>()), [55, 3, 2]); // 55 kinds, not one stack
+    assert_eq!(storage(&[p(17, 16)]), [2, 1, 1]);
+    assert_eq!(height_note(1, Stair::Off), ("This build is 1 block high.".into(), false));
+    assert!(!height_note(100, Stair::Classic).1);
+    assert!(height_note(101, Stair::Classic).0.contains("valley") && !height_note(101, Stair::Valley).0.contains("valley"));
+}
