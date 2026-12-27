@@ -106,6 +106,12 @@ export function mapColors(build: Build): Uint8Array {
   return ids;
 }
 
+/** The map with only the ticked blocks filled in; every other spot stays empty (0). */
+export function progressColors({ size: [w], palette }: Build, colors: Uint8Array, top: Int32Array, ticked: ReadonlySet<string>): Uint8Array {
+  const done = palette.map((b) => ticked.has(b.id));
+  return colors.map((color, i) => (done[top[i + w]] ? color : 0));
+}
+
 /** Colors for a map file only: all four shades of all colors, which blocks cannot make. */
 export function fileOnlyColors(img: PixelImage, colors: number[], o: QuantizeOptions): Uint8Array {
   const { pick, shade } = quantize(img, colors, o);
@@ -133,6 +139,20 @@ export interface Part {
   stack: number;
 }
 
+/** Slots and chests for a list, as numbers to collect in: a part stack takes a whole slot, and a chest has 27. */
+export function storage(parts: Pick<Part, 'count' | 'stack'>[]) {
+  const slots = parts.reduce((sum, p) => sum + Math.ceil(p.count / p.stack), 0);
+  return { slots, chests: Math.ceil(slots / 27), doubles: Math.ceil(slots / 54) };
+}
+
+/** Above this a build counts as tall: a lot of climbing and long falls. */
+const TALL = 100;
+export function heightNote(high: number, stair: string): { text: string; tall: boolean } {
+  const text = `This build is ${high} block${high === 1 ? '' : 's'} high.`;
+  if (high <= TALL) return { text, tall: false };
+  return { text: `${text} That is tall, so expect a lot of climbing. To make it lower, choose ${stair === 'classic' ? '"On (valley)", ' : ''}a lower "Max height" under More settings, or "Off (flat)".`, tall: true };
+}
+
 function toParts(palette: Block[], counts: Int32Array): Part[] {
   const parts = new Map<string, Part>();
   palette.forEach(({ id, color, stack }, i) => {
@@ -142,6 +162,28 @@ function toParts(palette: Block[], counts: Int32Array): Part[] {
     else parts.set(id, { id, color, stack, count: counts[i] });
   });
   return [...parts.values()].sort((a, b) => b.count - a.count);
+}
+
+/** Width and length of a section, the same as a chunk. */
+export const SECTION = 16;
+/** What one section needs. Sections go row by row; the extra north row belongs to the top ones. */
+export function sectionParts({ size: [w], palette, blocks }: Build, section: number): Part[] {
+  const counts = new Int32Array(palette.length);
+  for (let i = 0; i < blocks.length; i += 4) {
+    const row = Math.floor(Math.max(0, blocks[i + 2] - 1) / SECTION);
+    if (row * (w / SECTION) + Math.floor(blocks[i] / SECTION) === section) counts[blocks[i + 3]]++;
+  }
+  return toParts(palette, counts);
+}
+
+/** A number that tells builds apart (FNV-1a), the same in both apps. */
+export function fingerprint({ size, palette, blocks }: Build): number {
+  let hash = 0x811c9dc5;
+  const add = (n: number) => { hash = Math.imul(hash ^ n, 0x01000193); };
+  size.forEach(add);
+  for (const { id } of palette) for (const c of id) add(c.charCodeAt(0));
+  blocks.forEach(add);
+  return hash >>> 0;
 }
 
 /** Parts for the whole build, and for each map's own file, which includes its north row. Maps go row by row. */

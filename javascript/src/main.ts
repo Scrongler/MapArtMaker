@@ -1,6 +1,7 @@
 import './style.css';
 import MapWorker from './worker.ts?worker&inline';
-import { MAP, topBlocks, type BuildOptions, type Part } from './build.ts';
+import { fingerprint, heightNote, MAP, progressColors, SECTION, sectionParts, storage, topBlocks, type BuildOptions, type Part } from './build.ts';
+import LIGHTS from './lights.json' with { type: 'json' };
 import { blocksOf, COLORS, nameOf, PRESETS, resolveChoices, resolveSupport, rgbOf, versionName, VERSIONS, WATER, type Choices, type Version } from './data.ts';
 import { guide } from './guide.ts';
 import { applied, DOWNLOAD_MB, downloadTextures, icon, remembered, useDrawings, useTextures } from './icons.ts';
@@ -19,19 +20,21 @@ const presetSelect = $<HTMLSelectElement>('preset');
 const scope = $<HTMLSelectElement>('scope');
 const status = $('status'), errorBox = $('error'), hover = $('hover');
 const original = $<HTMLCanvasElement>('original'), preview = $<HTMLCanvasElement>('preview');
-const before = $<HTMLCanvasElement>('before'), split = $<HTMLInputElement>('split'), tip = $('block-tip');
+const before = $<HTMLCanvasElement>('before'), beforeWhat = $<HTMLSelectElement>('before-what'), split = $<HTMLInputElement>('split'), tip = $('block-tip');
 const view = $('view'), sheet = $('sheet');
 const theme = $<HTMLSelectElement>('theme');
 const saveButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-format]')];
 
 interface Preset { choices: Choices; banned: string[]; support: string }
-interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; place: string[]; presets: Record<string, Preset>; theme: string }
+interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; finished: { build: number; sections: number[] }; place: string[]; presets: Record<string, Preset>; theme: string }
 interface Project extends Omit<Saved, 'presets' | 'theme'> { app: string; center: { x: number; y: number }; picture: { name: string; data: string } }
 
 let choices: Choices = {};
 let banned: string[] = [];
 let presets: Record<string, Preset> = {};
 let ticked = new Set<string>();
+let finished = new Set<number>(), finishedBuild = 0; // finished sections, and the fingerprint of the build they belong to
+let section = 0, sectionsCleared = false;
 let sort: { by: 'name' | 'count' | 'stacks'; down: boolean } = { by: 'count', down: true };
 let picture: { bitmap: ImageBitmap; name: string; file: File } | undefined;
 let center = { x: 0.5, y: 0.5 };
@@ -55,15 +58,26 @@ worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
   if (r.id !== lastBuild) return; // older settings finished late
   shown = { result: r, tops: r.build && topBlocks(r.build) };
   drawColors(preview, r);
+  drawColors($<HTMLCanvasElement>('section-map'), r);
+  const lost = !!r.build && finished.size > 0 && fingerprint(r.build) !== finishedBuild;
+  if (lost) {
+    finished.clear();
+    sectionsCleared = true;
+    remember();
+  }
   sheet.style.setProperty('--shape', String(r.width / r.height));
   sheet.style.setProperty('--wall-block', `${100 / 7 / (r.width / MAP)}% ${100 / 7 / (r.height / MAP)}%`); // one map covers one block, as in the game
   listScopes();
   showGuide();
+  showHeight();
   saveButtons.forEach((b) => (b.disabled = !r.build && (b.dataset.format === 'litematic' || b.dataset.format === 'nbt')));
   status.textContent = r.build
     ? `Ready. ${r.build.size[0]} wide, ${r.build.size[1]} high, ${r.build.size[2]} long, with the extra north row.`
     : 'Ready. These colors can only be saved as a map file.';
+  if (lost) status.textContent += ` ${CLEARED}`;
 };
+
+const CLEARED = 'The build changed, so your finished sections were cleared.';
 
 function showError(message: string) {
   errorBox.textContent = message;
@@ -76,6 +90,16 @@ function clearResult() {
   preview.getContext('2d')!.clearRect(0, 0, preview.width, preview.height);
   listScopes();
   showGuide();
+  showHeight();
+}
+
+function showHeight() {
+  const high = shown?.result.build?.size[1], note = $('height-note');
+  note.hidden = !high;
+  if (!high) return;
+  const { text, tall } = heightNote(high, field('stair').value);
+  note.textContent = text;
+  note.className = tall ? 'warning' : 'note';
 }
 
 // ---- Picture ----
@@ -90,6 +114,7 @@ async function load(file: File | undefined): Promise<void> {
     picture?.bitmap.close();
     const name = file.name.replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'map-art';
     picture = { bitmap, name, file };
+    undithers = '';
     $<HTMLButtonElement>('project-save').disabled = false;
     $('examples').hidden = true;
     compareBox.hidden = false;
@@ -170,8 +195,7 @@ function changed() {
   original.width = Math.max(1, Math.round((512 * columns) / long));
   original.height = Math.max(1, Math.round((512 * rows) / long));
   drawPicture(original, picture.bitmap);
-  [before.width, before.height] = [original.width, original.height];
-  before.getContext('2d')!.drawImage(original, 0, 0);
+  if (beforeWhat.value === 'original') drawBefore(); // the other one takes long, so it waits until things settle
   errorBox.hidden = true;
   status.textContent = 'Working…';
   saveButtons.forEach((b) => (b.disabled = true));
@@ -188,7 +212,41 @@ function rebuild() {
     return showError(`${columns} × ${rows} is ${columns * rows} maps. This app can make up to ${MAX_MAPS} at once, so split the picture into parts.`);
   }
   send({ type: 'build', id: lastBuild, job: makeJob(columns * MAP, rows * MAP) });
+  if (beforeWhat.value === 'none') drawBefore();
 }
+
+const undithered = styleWorker((_, r) => (r ? drawColors(before, r) : (before.width = MAP)));
+let undithers = '';
+function drawBefore() {
+  if (!picture) return;
+  if (beforeWhat.value === 'original') {
+    [before.width, before.height] = [original.width, original.height];
+    before.getContext('2d')!.drawImage(original, 0, 0);
+    undithers = '';
+    return;
+  }
+  // Dithering and its strength don't change this picture, so it stays while their settings move.
+  const { form: all, choices, banned } = settings();
+  const wanted = JSON.stringify([{ ...all, dither: '', strength: '' }, choices, banned, center]);
+  if (wanted === undithers) return;
+  undithers = wanted;
+  undithered(makeJob(number('columns') * MAP, number('rows') * MAP), [{ dither: 'none', match: field('match').value as Style['match'] }]);
+}
+beforeWhat.onchange = () => {
+  if (split.value === '0') { split.value = '50'; split.dispatchEvent(new Event('input')); }
+  if (number('columns') * number('rows') <= MAX_MAPS) drawBefore();
+};
+
+// How the game would light the map: only laid over the preview, so nothing is built again and no file changes.
+const light = $<HTMLSelectElement>('light');
+light.append(...LIGHTS.map((l, i) => new Option(l.name, String(i))));
+light.onchange = () => {
+  const { map, wall, note } = LIGHTS[Number(light.value)];
+  sheet.style.setProperty('--light', map);
+  sheet.style.setProperty('--wall-light', wall);
+  $('light-note').textContent = note;
+  $('light-note').hidden = !note;
+};
 
 /** The picture at the given size, with all current settings. */
 function makeJob(across: number, down: number): Job {
@@ -214,7 +272,7 @@ const placeInputs = [...$('place').querySelectorAll('input')];
 function settings() {
   const values: Saved['form'] = {};
   for (const el of form.querySelectorAll<HTMLInputElement>('[name]')) values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
-  return { form: values, choices, banned, ticked: [...ticked], place: placeInputs.map((el) => el.value) };
+  return { form: values, choices, banned, ticked: [...ticked], finished: { build: finishedBuild, sections: [...finished] }, place: placeInputs.map((el) => el.value) };
 }
 
 const STORE = 'map-art-generator';
@@ -235,7 +293,7 @@ function restore() {
   }
   theme.value = saved.theme ?? 'light dark';
   if (!theme.value) theme.value = 'light dark';
-  document.documentElement.style.colorScheme = theme.value;
+  document.documentElement.dataset.theme = theme.value;
   applySettings(saved);
 }
 
@@ -254,6 +312,11 @@ function applySettings(saved: Partial<Saved>) {
     }
   }
   if (Array.isArray(saved.ticked)) ticked = new Set(saved.ticked.filter((id) => typeof id === 'string'));
+  if (Array.isArray(saved.finished?.sections)) {
+    finished = new Set(saved.finished.sections.filter((n) => Number.isInteger(n) && n >= 0));
+    finishedBuild = saved.finished.build;
+    sectionsCleared = false;
+  }
   if (Array.isArray(saved.place)) placeInputs.forEach((el, i) => (el.value = String(saved.place![i] ?? el.defaultValue)));
   const now = readPreset({ choices: saved.choices ?? {}, banned: saved.banned ?? [], support: field('support').value });
   if (now) ({ choices, banned } = now);
@@ -281,24 +344,30 @@ const styleButtons = STYLES.map((style) => {
 $('styles').append(...styleButtons);
 compareBox.ontoggle = compare;
 
-let comparer: Worker | undefined, lastCompare = 0;
+const compareStyles = styleWorker((index, r) => {
+  if (r) drawColors(styleButtons[index].querySelector('canvas')!, r);
+  else for (const b of styleButtons) b.querySelector('canvas')!.width = MAP; // clears it; the build shows the reason
+});
 /** Draws the picture in every style, never bigger than one map, so it stays quick for any map size. */
 function compare() {
   if (!compareBox.open || !picture) return;
-  if (!comparer) {
-    comparer = new MapWorker(); // its own, so it never waits for a big build
-    comparer.onmessage = ({ data: r }: MessageEvent<Reply>) => {
-      if (r.id !== lastCompare) return;
-      if (r.type === 'compared') drawColors(styleButtons[r.index].querySelector('canvas')!, r);
-      else for (const b of styleButtons) b.querySelector('canvas')!.width = MAP; // clears it; the build shows the reason
-    };
-  }
   const columns = number('columns'), rows = number('rows'), scale = MAP / Math.max(columns, rows);
   $('compare-note').hidden = columns * rows === 1;
-  comparer.postMessage({
-    type: 'compare', id: ++lastCompare, styles: STYLES,
-    job: makeJob(Math.max(1, Math.round(columns * scale)), Math.max(1, Math.round(rows * scale))),
-  } satisfies Request);
+  compareStyles(makeJob(Math.max(1, Math.round(columns * scale)), Math.max(1, Math.round(rows * scale))), STYLES);
+}
+
+/** Makes a picture in several styles, in a worker of its own so it never waits for a big build. Only the newest call is shown; without a picture it failed. */
+function styleWorker(show: (index: number, r?: Reply & { type: 'compared' }) => void) {
+  let worker: Worker | undefined, last = 0;
+  return (job: Job, styles: Style[]) => {
+    if (!worker) {
+      worker = new MapWorker();
+      worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
+        if (r.id === last) show(r.type === 'compared' ? r.index : 0, r.type === 'compared' ? r : undefined);
+      };
+    }
+    worker.postMessage({ type: 'compare', id: ++last, styles, job } satisfies Request);
+  };
 }
 
 // ---- Block selection ----
@@ -495,12 +564,14 @@ async function loadTextures(file: File) {
   }
   showPalette();
   listParts();
+  showSection();
 }
 $('textures-size').textContent = DOWNLOAD_MB.toFixed(1);
 if (!remembered) downloadTextures(everyBlock()).then((count) => {
   if (!count) return;
   showPalette();
   listParts();
+  showSection();
 }).catch(() => {
   if (!applied) $('block-name').textContent = 'The real block textures could not be loaded, so you see drawings. Reload the page with internet to try again.';
 });
@@ -513,6 +584,7 @@ $('drawings').onclick = () => {
   useDrawings();
   showPalette();
   listParts();
+  showSection();
 };
 
 // ---- Preview and materials ----
@@ -554,6 +626,7 @@ function listScopes() {
   scope.value = before;
   if (!scope.value) scope.value = 'whole';
   listParts();
+  drawProgress();
 }
 scope.onchange = listParts;
 $('parts-search').oninput = listParts;
@@ -561,6 +634,16 @@ $('parts-search').oninput = listParts;
 function amount(count: number, stack: number): string {
   const stacks = Math.floor(count / stack), rest = count % stack;
   return [stacks && `${stacks} × ${stack}`, rest].filter(Boolean).join(' + ');
+}
+
+/** The whole map with only the ticked blocks, whatever the list shows. */
+function drawProgress() {
+  const { result, tops } = shown ?? {};
+  $('progress-box').hidden = !tops;
+  if (!result || !tops) return;
+  const canvas = $<HTMLCanvasElement>('progress');
+  drawColors(canvas, { ...result, colors: progressColors(result.build!, result.colors, tops.block, ticked) });
+  canvas.style.width = `min(100%, 38vh * ${result.width / result.height})`;
 }
 
 function listParts() {
@@ -589,6 +672,7 @@ function listParts() {
       tick.onchange = () => {
         ticked[tick.checked ? 'add' : 'delete'](id);
         row.classList.toggle('collected', tick.checked);
+        drawProgress();
         remember();
       };
       row.classList.toggle('collected', tick.checked);
@@ -598,14 +682,21 @@ function listParts() {
       name.scope = 'row';
       name.append(label);
       row.append(name);
-      for (const text of [count.toLocaleString('en'), amount(count, stack), (count / stack / 27).toFixed(2)]) row.insertCell().textContent = text;
+      for (const text of [count.toLocaleString('en'), amount(count, stack), (count / stack / 27).toFixed(2), chestsShort({ count, stack })]) row.insertCell().textContent = text;
       return row;
     }),
   );
   const total = parts.reduce((sum, p) => sum + p.count, 0);
   const extra = scope.value === 'whole' ? 'with the north row and support blocks' : 'with its own north row; next to a map above, that row is already built';
-  $('total').textContent = !parts.length ? 'Nothing to build yet.' : scope.value === 'most' ? 'The most of each block that any single map needs.' : `${total.toLocaleString('en')} blocks of ${parts.length} kinds, ${extra}`;
+  const said = scope.value === 'most' ? 'The most of each block that any single map needs' : `${total.toLocaleString('en')} blocks of ${parts.length} kinds, ${extra}`;
+  $('total').textContent = !parts.length ? 'Nothing to build yet.' : `${said}. All together: ${chestsLong(parts)}.`;
 }
+const chestsShort = (part: Pick<Part, 'count' | 'stack'>) => { const { chests, doubles } = storage([part]); return `${chests} (${doubles})`; };
+const chestsLong = (parts: Part[]) => {
+  const some = (n: number, name: string) => `${n.toLocaleString('en')} ${name}${n === 1 ? '' : 's'}`;
+  const { slots, chests, doubles } = storage(parts);
+  return `${some(slots, 'slot')} = ${some(chests, 'chest')} or ${some(doubles, 'double chest')}`;
+};
 
 let listed: Part[] = [];
 $('parts-head').onclick = (e) => {
@@ -618,7 +709,7 @@ $('parts-head').onclick = (e) => {
   listParts();
 };
 const partsText = () =>
-  listed.map((p) => `[${ticked.has(p.id) ? 'x' : ' '}] ${nameOf(p.id)}: ${p.count} (${amount(p.count, p.stack)})`).join('\r\n') + '\r\n';
+  listed.map((p) => `[${ticked.has(p.id) ? 'x' : ' '}] ${nameOf(p.id)}: ${p.count} (${amount(p.count, p.stack)}), ${chestsLong([p])}`).join('\r\n') + `\r\nTotal: ${chestsLong(listed)}\r\n`;
 $('parts-copy').onclick = async () => {
   try {
     await navigator.clipboard.writeText(partsText());
@@ -629,24 +720,106 @@ $('parts-copy').onclick = async () => {
 };
 $('parts-txt').onclick = () => save(new Blob([partsText()]), `${picture!.name}_materials.txt`);
 $('parts-csv').onclick = () => {
-  const lines = listed.map((p) => [nameOf(p.id), `minecraft:${p.id}`, p.count, p.stack, (p.count / p.stack).toFixed(2), (p.count / p.stack / 27).toFixed(2), ticked.has(p.id) ? 'yes' : 'no'].join(','));
-  save(new Blob([['Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected', ...lines, ''].join('\r\n')]), `${picture!.name}_materials.csv`);
+  const lines = listed.map((p) => [nameOf(p.id), `minecraft:${p.id}`, p.count, p.stack, (p.count / p.stack).toFixed(2), (p.count / p.stack / 27).toFixed(2), ticked.has(p.id) ? 'yes' : 'no', ...Object.values(storage([p]))].join(','));
+  lines.push(['Total', '', listed.reduce((sum, p) => sum + p.count, 0), '', '', '', '', ...Object.values(storage(listed))].join(','));
+  save(new Blob([['Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected,Slots,Chests,Double chests', ...lines, ''].join('\r\n')]), `${picture!.name}_materials.csv`);
 };
 $('parts-untick').onclick = () => {
   ticked.clear();
   listParts();
+  drawProgress();
   remember();
+};
+
+// ---- Sections ----
+
+const sectionX = $<HTMLInputElement>('section-x'), sectionZ = $<HTMLInputElement>('section-z'), sectionDone = $<HTMLInputElement>('section-done');
+const sectionsAcross = () => shown!.result.width / SECTION;
+const sectionCount = () => sectionsAcross() * (shown!.result.height / SECTION);
+
+/** The whole map with the finished sections covered, and the chosen section block by block. */
+function showSection() {
+  const { result, tops } = shown ?? {}, build = result?.build;
+  $('sections').hidden = !build;
+  if (!result || !build || !tops) return;
+  const across = sectionsAcross(), count = sectionCount(), down = count / across;
+  if (section >= count) section = 0;
+  const column = section % across, row = Math.floor(section / across);
+  [sectionX.max, sectionZ.max, sectionX.value, sectionZ.value] = [across, down, column + 1, row + 1].map(String);
+  sectionDone.checked = finished.has(section);
+  $<HTMLButtonElement>('section-next').disabled = finished.size >= count;
+  $('section-count').textContent = `${finished.size.toLocaleString('en')} of ${count.toLocaleString('en')} sections finished.`;
+  $('section-cleared').textContent = sectionsCleared ? CLEARED : '';
+
+  $('section-pick').style.width = `min(100%, 290px, ${(290 * across) / down}px)`;
+  const marks = $<HTMLCanvasElement>('section-marks'), g = marks.getContext('2d')!; // one pixel per section
+  [marks.width, marks.height] = [across, down];
+  g.fillStyle = '#2f9e6bcc';
+  for (const s of finished) g.fillRect(s % across, Math.floor(s / across), 1, 1);
+  Object.assign($('section-here').style, { left: `${(column / across) * 100}%`, top: `${(row / down) * 100}%`, width: `${100 / across}%`, height: `${100 / down}%` });
+
+  const [x0, y0, z0] = buildPlace(build).origin;
+  const left = x0 + column * SECTION, top = z0 + 1 + row * SECTION;
+  $('section-place').textContent = `This section covers X ${left} to ${left + SECTION - 1}, Z ${top} to ${top + SECTION - 1}.${row ? '' : ` The first row here, at Z ${z0}, is the extra north row.`}`;
+  const cells: HTMLElement[] = [];
+  for (let z = row && row * SECTION + 1; z <= (row + 1) * SECTION; z++) for (let x = column * SECTION; x < (column + 1) * SECTION; x++) {
+    const i = z * result.width + x, block = build.palette[tops.block[i]];
+    const cell = document.createElement(block ? 'img' : 'i');
+    if (block) Object.assign(cell, { src: icon(block.id, block.color), alt: '', title: `${nameOf(block.id)}: X ${x0 + x}, Y ${y0 + tops.y[i]}, Z ${z0 + z}` });
+    cells.push(cell);
+  }
+  $('section-view').replaceChildren(...cells);
+  $('section-spot').textContent = 'Point at a block to see its name and place.';
+  $('section-parts').replaceChildren(
+    ...sectionParts(build, section).map(({ id, color, count, stack }) => {
+      const li = document.createElement('li'), image = document.createElement('img');
+      Object.assign(image, { src: icon(id, color), alt: '' });
+      li.append(image, `${nameOf(id)}: ${count} (${amount(count, stack)})`);
+      return li;
+    }),
+  );
+}
+function goToSection(column: number, row: number) {
+  const across = sectionsAcross(), clamp = (v: number, most: number) => Math.max(0, Math.min(most - 1, Math.floor(v) || 0));
+  section = clamp(row, sectionCount() / across) * across + clamp(column, across);
+  showSection();
+}
+sectionX.onchange = sectionZ.onchange = () => goToSection(sectionX.valueAsNumber - 1, sectionZ.valueAsNumber - 1);
+$('section-pick').onclick = (e) => {
+  const { left, top, width, height } = $('section-pick').getBoundingClientRect(), across = sectionsAcross();
+  goToSection(((e.clientX - left) / width) * across, ((e.clientY - top) / height) * (sectionCount() / across));
+};
+sectionDone.onchange = () => {
+  finished[sectionDone.checked ? 'add' : 'delete'](section);
+  finishedBuild = fingerprint(shown!.result.build!);
+  sectionsCleared = false;
+  showSection();
+  remember();
+};
+$('section-next').onclick = () => {
+  const count = sectionCount();
+  do section = (section + 1) % count; while (finished.has(section)); // the button is off when all are finished
+  showSection();
+};
+$('section-view').onpointerover = (e) => {
+  const { title } = e.target as HTMLElement;
+  if (title) $('section-spot').textContent = title;
 };
 
 // ---- Build guide ----
 
+function buildPlace({ size: [width, height, length] }: NonNullable<Result['build']>) {
+  const [x, z, y] = placeInputs.map((el) => (Number.isFinite(el.valueAsNumber) ? Math.floor(el.valueAsNumber) : Number(el.defaultValue)));
+  return guide(x, z, y, width / MAP, (length - 1) / MAP, height);
+}
+
 function showGuide() {
+  showSection();
   const build = shown?.result.build;
   $('guide').hidden = !build;
   if (!build) return;
-  const [width, height, length] = build.size, columns = width / MAP, rows = (length - 1) / MAP;
-  const [x, z, y] = placeInputs.map((el) => (Number.isFinite(el.valueAsNumber) ? Math.floor(el.valueAsNumber) : Number(el.defaultValue)));
-  const { origin, spots, fits, highest } = guide(x, z, y, columns, rows, height);
+  const [width, height, length] = build.size;
+  const { origin, spots, fits, highest } = buildPlace(build);
   const at = (p: number[]) => p.join(', ');
   $('guide-size').textContent = `Size: ${width} blocks west to east, ${length} north to south, ${height} high.`;
   const warning = $('guide-warning');
@@ -719,7 +892,7 @@ $<HTMLInputElement>('project-open').onchange = (e) => {
   if (file) openProject(file);
 };
 theme.onchange = () => {
-  document.documentElement.style.colorScheme = theme.value;
+  document.documentElement.dataset.theme = theme.value;
   remember();
 };
 

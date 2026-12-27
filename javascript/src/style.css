@@ -1,3 +1,6 @@
+/* set here, not from the script: the build turns light-dark() into variables that only follow color-scheme rules in this file */
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 :root {
   color-scheme: light dark;
   --bg: light-dark(#e3e8e1, #121614);
@@ -44,10 +47,24 @@ main > :is(.list, .guide) { grid-column: 2; }
 .guide p, .guide ol { max-width: 75ch; margin: 0; }
 .guide ol { padding-left: 22px; }
 .guide li + li { margin-top: 4px; }
-.guide input { width: 90px; }
+.guide input[type="number"] { width: 90px; }
+#section-pictures { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+#section-pick { position: relative; cursor: pointer; }
+#section-pick canvas { display: block; width: 100%; image-rendering: pixelated; }
+#section-pick #section-marks { position: absolute; inset: 0; height: 100%; background: none; }
+#section-here { position: absolute; outline: 2px solid #fff; box-shadow: 0 0 0 4px #000; pointer-events: none; }
+#section-view { display: grid; grid-template-columns: repeat(16, 1fr); gap: 1px; width: min(100%, 335px); }
+#section-view > * { width: 100%; aspect-ratio: 1; background: var(--behind); image-rendering: pixelated; }
+#section-view > i { background: var(--bg); }
+#section-pictures > div:last-child { flex: 1 1 270px; min-width: 0; }
+#section-parts { columns: 260px; margin: 0; padding: 0; list-style: none; }
+#section-parts li { display: flex; gap: 8px; align-items: center; padding: 2px 0; break-inside: avoid; }
+#section-parts img { width: 22px; height: 22px; border-radius: 2px; image-rendering: pixelated; background: var(--behind); }
 .wide { overflow-x: auto; max-height: 60vh; }
 .warning { color: light-dark(#9a2412, #ffb4a3); font-weight: 600; }
-.list { overflow-x: auto; } /* very long numbers scroll here, not the whole page */
+#progress-box { position: sticky; top: 0; z-index: 1; padding-block: 8px; background: var(--panel); } /* stays in sight while the list scrolls */
+#progress { image-rendering: pixelated; }
+.list .wide { max-height: none; }
 
 select, button, .button, input:not([type="checkbox"], [type="radio"], [type="range"]) {
   font: inherit; padding: 5px 10px; min-height: 34px; min-width: 0; border: 1px solid var(--line); border-radius: 2px; background: var(--raised); color: inherit;
@@ -103,9 +120,10 @@ figcaption button { width: 34px; padding: 0 0 3px; font-size: 18px; line-height:
 #sheet { --room: 100cqw; position: relative; width: calc(var(--zoom, 1) * min(var(--room), (var(--tall) - 20px - var(--around, 0px)) * var(--shape, 1))); aspect-ratio: var(--shape, 1); margin-inline: auto; }
 .on-wall #wall { position: relative; z-index: 0; --around: 18vh; overflow: hidden; padding: 9vh 14cqw; background: #7b7f81; }
 .on-wall #sheet { --room: 72cqw; box-shadow: 0 0 0 3px #8a6238, 0 0 0 5px #5d4023, 0 6px 16px 4px #0008; }
-.on-wall #sheet::before { content: ""; position: absolute; inset: -300%; z-index: -1; background: url(./wall.svg) 0 0 / var(--wall-block, calc(100% / 7) calc(100% / 7)); }
+.on-wall #sheet::before { content: ""; position: absolute; inset: -300%; z-index: -1; background: var(--wall-light, #fff) url(./wall.svg) 0 0 / var(--wall-block, calc(100% / 7) calc(100% / 7)); background-blend-mode: multiply; }
 #before-box { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 #before { width: 100%; height: 100%; clip-path: inset(0 calc(100% - var(--split, 0%)) 0 0); }
+#light-over { position: absolute; inset: 0; background: var(--light, #fff); mix-blend-mode: multiply; }
 /* The slider sticks out half a handle on both sides, so the middle of the handle is exactly the line. */
 #split { appearance: none; position: absolute; top: 0; left: -16px; width: calc(100% + 32px); height: 100%; margin: 0; background: none; outline: none; }
 #split::-webkit-slider-runnable-track { height: 100%; }
@@ -177,6 +195,7 @@ th img { width: 22px; height: 22px; border-radius: 2px; image-rendering: pixelat
   main > section { grid-area: auto !important; }
   main:not([data-tab="pictures"]) > .pictures, main:not([data-tab="blocks"]) > .blocks, main:not([data-tab="settings"]) > .settings, main:not([data-tab="list"]) > :is(.list, .guide) { display: none; }
   footer { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+  #progress-box { top: 37px; } /* below the status line */
   #tabs { position: fixed; inset: auto 0 0; z-index: 2; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--line); }
   #tabs button { min-height: 46px; padding-inline: 2px; }
   #tabs [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }

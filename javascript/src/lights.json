@@ -1,0 +1,8 @@
+[
+  {"name":"As now","map":"#ffffff","wall":"#ffffff","note":""},
+  {"name":"Day","map":"#ffffff","wall":"#ffffff","note":"In full daylight the game shows the map's own colors, so this looks the same as \"As now\"."},
+  {"name":"Sunset","map":"#8282bf","wall":"#8282bf","note":"The whole map gets evenly darker and a bit blue. Its own shading stays the same, and the game puts no orange light on it."},
+  {"name":"Night","map":"#474781","wall":"#474781","note":"Outdoors at night without torches. A map in your hand looks the same as one in a normal item frame."},
+  {"name":"Night, torches","map":"#ccb7b7","wall":"#ccb7b7","note":"At night, with a torch 4 blocks away: darker and a little warmer. Right next to a torch a map shows almost its full colors. In the game the light also flickers a little."},
+  {"name":"Night, glow frame","map":"#fff3f1","wall":"#474781","note":"A glow item frame keeps its map bright at night, but does not light the wall around it."}
+]

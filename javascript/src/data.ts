@@ -99,6 +99,10 @@ export const PRESETS: Record<string, { choices: (v: Version) => Choices; support
   // Wool and carpet share the same 16 colors, so together means carpet on top of wool.
   'Wool + carpet': { choices: (v) => only(v, (b) => b.id.endsWith('_carpet')), support: 'white_wool' },
   'Cheap survival': { choices: (v) => only(v, (b) => !EXPENSIVE.test(b.id)) },
+  // The block list holds nothing that is creative only. Pale oak and pale moss were still an experiment before 1.21.4.
+  'Survival friendly': { choices: (v) => only(v, (b) => v !== '1.21.3' || !b.id.includes('pale_')) },
+  // Not by `kind`: 2 also covers blocks that only pop off, such as carpet.
+  'No gravity blocks': { choices: (v) => only(v, (b) => !/^(red_)?sand$|^gravel$|_concrete_powder$/.test(b.id)) },
 };
 
 function only(v: Version, keep: (b: Block) => boolean): Choices {
