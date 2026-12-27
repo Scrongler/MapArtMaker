@@ -1,7 +1,7 @@
 //! Clicks through the whole window without a screen.
 use super::*;
 
-struct Robot { ctx: Context, app: App, time: f64 }
+struct Robot { ctx: Context, app: App, time: f64, width: f32 }
 
 /// Every piece of text on screen and where it is.
 fn texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
@@ -16,14 +16,14 @@ impl Robot {
     fn new() -> Self {
         let ctx = Context::default();
         let app = App::new(ctx.clone());
-        let mut robot = Self { ctx, app, time: 0.0 };
+        let mut robot = Self { ctx, app, time: 0.0, width: 1700.0 };
         robot.frame(vec![]);
         robot
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
         self.time += 0.05;
         // Tall enough that nothing has to be scrolled to.
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1700.0, 4200.0))), time: Some(self.time), events, focused: true, ..Default::default() };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 7000.0))), time: Some(self.time), events, focused: true, ..Default::default() };
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.show(ui));
         let mut all = vec![];
@@ -143,6 +143,11 @@ fn everything_in_the_window_works() {
     r.click_at(pos2(52.0, first_row.max.y + 25.0));
     assert_eq!(r.app.state.choices[&1], None);
 
+    // Its name shows while the mouse is on it.
+    r.frame(vec![Event::PointerMoved(pos2(53.0, first_row.max.y + 25.0))]);
+    r.frame(vec![]);
+    assert!(r.frame(vec![]).iter().any(|(t, _)| t == "Off: do not use this color"));
+
     // Materials.
     let part = name_of(&victim);
     r.click(&part);
@@ -151,7 +156,9 @@ fn everything_in_the_window_works() {
     assert!(r.app.sort == (Sort::Name, false));
 
     // Crop: scroll to zoom, drag to move.
-    let original = r.frame(vec![]).iter().rfind(|(t, _)| t == "Original").unwrap().1.center() + vec2(150.0, 200.0);
+    r.click("Original picture");
+    for _ in 0..10 { r.frame(vec![]); }
+    let original = r.frame(vec![]).iter().rfind(|(t, _)| t == "Original picture").unwrap().1.center() + vec2(150.0, 200.0);
     r.frame(vec![Event::PointerMoved(original)]);
     for _ in 0..4 { r.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, 3.0), phase: TouchPhase::Move, modifiers: Modifiers::NONE }]); }
     for _ in 0..10 { r.frame(vec![]); }
@@ -169,9 +176,46 @@ fn everything_in_the_window_works() {
 
     // The smallest zoom shows the whole map: wide window, narrow window, tall and wide builds.
     for (room, shape) in [(1036.0, 1.0), (300.0, 1.0), (600.0, 3.0), (1036.0, 0.5)] {
-        let width = whole_map_width(room, shape);
+        let width = whole_map_width(room, 686.0, shape);
         assert!(width <= room && width * shape <= 686.5 && (width == room || width * shape > 685.0));
     }
+
+    // The line over the map follows the mouse and the arrow keys, also on the wall, and never leaves the map.
+    for wall in [false, true] {
+        r.app.state.settings.wall = wall;
+        r.app.split = 0.0;
+        for _ in 0..3 { r.frame(vec![]); }
+        let line = |r: &Robot| r.ctx.read_response(Id::new("split")).unwrap().rect;
+        let from = line(&r).center();
+        r.frame(vec![Event::PointerMoved(from + vec2(4.0, 0.0))]);
+        r.frame(vec![button(from + vec2(4.0, 0.0), true)]);
+        r.frame(vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+        r.frame(vec![Event::PointerMoved(from + vec2(120.0, 0.0))]);
+        r.frame(vec![button(from + vec2(120.0, 0.0), false)]);
+        r.frame(vec![]);
+        assert!((line(&r).center().x - from.x - 120.0).abs() < 1.0, "{from:?} {:?}", line(&r));
+        let before = r.app.split;
+        r.frame(vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!((before - r.app.split - 0.02).abs() < 0.001);
+        for _ in 0..60 { r.frame(vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]); }
+        assert!(r.app.split == 0.0);
+    }
+
+    // A small window shows one part at a time; a new picture brings its own part back.
+    r.width = 500.0;
+    let shows = |r: &mut Robot, words: &str| r.frame(vec![]).iter().any(|(t, _)| t == words);
+    assert!(shows(&mut r, "In-game map") && !shows(&mut r, "Block selection"));
+    for (tab, words) in [("Blocks", "Block selection"), ("Settings", "Save .litematic"), ("Materials", "Build guide")] {
+        r.click(tab);
+        assert!(shows(&mut r, words) && !shows(&mut r, "In-game map"), "{tab}");
+        let right = r.frame(vec![]).iter().map(|(_, at)| at.right()).fold(0.0, f32::max);
+        assert!(right <= 500.0 || tab == "Materials", "{tab} is {right} wide"); // the table of the guide scrolls
+    }
+    r.app.open_path(&ctx, &file("cat.png"));
+    assert!(shows(&mut r, "In-game map"));
+    r.ready();
+    r.width = 1700.0;
+    for _ in 0..3 { r.frame(vec![]); }
 
     // Several maps, one map's list, then too many.
     r.app.state.settings.columns = 2;

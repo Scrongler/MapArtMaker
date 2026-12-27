@@ -16,6 +16,9 @@ const BIG_BUILD: u32 = 16;
 const READING: &str = "Reading textures…";
 /// Largest texture piece; the preview of a big build is cut into these.
 const TILE: usize = 1024;
+/// Icons next to each other in their sheet. Each has its own edge repeated around it, so no sliver of a neighbor shows.
+const ACROSS: usize = 32;
+const CELL: usize = textures::ICON + 2;
 /// The parchment edge of a map, as in the app's icon.
 const PARCHMENT: Color32 = Color32::from_rgb(0xd6, 0xbe, 0x96);
 const PARCHMENT_EDGE: Color32 = Color32::from_rgb(0xa9, 0x8d, 0x62);
@@ -43,7 +46,7 @@ fn style(s: &mut Style) {
     v.slider_trailing_fill = true;
     let (line, quiet) = (line(v), quiet(v));
     for (w, stroke) in [(&mut v.widgets.noninteractive, line), (&mut v.widgets.inactive, line), (&mut v.widgets.hovered, Stroke::new(1.0_f32, quiet)), (&mut v.widgets.active, Stroke::new(1.0_f32, quiet)), (&mut v.widgets.open, Stroke::new(1.0_f32, quiet))] {
-        (w.weak_bg_fill, w.bg_fill, w.bg_stroke, w.corner_radius, w.expansion) = (raised, line.color, stroke, CornerRadius::same(5), 0.0);
+        (w.weak_bg_fill, w.bg_fill, w.bg_stroke, w.corner_radius, w.expansion) = (raised, line.color, stroke, CornerRadius::same(2), 0.0);
         w.fg_stroke.color = ink;
     }
     s.spacing.item_spacing = vec2(7.0, 7.0);
@@ -52,8 +55,32 @@ fn style(s: &mut Style) {
     s.spacing.scroll = style::ScrollStyle::solid();
 }
 /// A panel of its own, like the cards on the website.
-fn card(v: &Visuals) -> Frame { Frame::new().fill(v.panel_fill).stroke(line(v)).corner_radius(10).inner_margin(14) }
+fn card(v: &Visuals) -> Frame { Frame::new().fill(v.panel_fill).stroke(line(v)).corner_radius(4).inner_margin(14) }
 fn parchment() -> Frame { Frame::new().fill(PARCHMENT).stroke(Stroke::new(1.0_f32, PARCHMENT_EDGE)).corner_radius(3) }
+
+/// The name of the app in our own pixel letters, the same as on the website.
+const TITLE: [&str; 9] = [
+    "#   #                  ###        #       ###                                #            ",
+    "## ##                 #   #       #      #   #                               #            ",
+    "# # #  ###  ####      #   # # ## ###     #      ###  ####   ###  # ##  ###  ###  ###  # ##",
+    "# # #     # #   #     ##### ##    #      # ### #   # #   # #   # ##       #  #  #   # ##  ",
+    "#   #  #### #   #     #   # #     #      #   # ##### #   # ##### #     ####  #  #   # #   ",
+    "#   # #   # #   #     #   # #     #      #   # #     #   # #     #    #   #  #  #   # #   ",
+    "#   #  #### ####      #   # #     ##      ###   ###  #   #  ###  #     ####  ##  ###  #   ",
+    "            #                                                                             ",
+    "            #                                                                             ",
+];
+/// Our own drawings, 16 by 16: a color and where it goes (x, y, width, height).
+type Drawing = &'static [(u32, &'static [[usize; 4]])];
+const WALL: Drawing = &[
+    (0x4d5052, &[[0, 0, 16, 16]]),
+    (0x7b7f81, &[[0, 0, 7, 3], [8, 0, 8, 3], [0, 4, 3, 3], [4, 4, 7, 3], [12, 4, 4, 3], [0, 8, 7, 3], [8, 8, 8, 3], [0, 12, 3, 3], [4, 12, 7, 3], [12, 12, 4, 3]]),
+    (0x8e9294, &[[0, 0, 6, 1], [8, 0, 7, 1], [4, 4, 6, 1], [12, 4, 4, 1], [0, 8, 6, 1], [8, 8, 7, 1], [4, 12, 6, 1], [12, 12, 4, 1]]),
+    (0x6d7173, &[[3, 2, 2, 1], [11, 1, 2, 1], [6, 6, 3, 1], [1, 5, 1, 1], [13, 6, 2, 1], [2, 9, 2, 1], [10, 10, 3, 1], [8, 13, 2, 1], [5, 14, 2, 1], [13, 14, 1, 1]]),
+];
+const PAPER: Drawing = &[
+    (0xa98d62, &[[1, 1, 2, 1], [6, 3, 1, 2], [11, 0, 3, 1], [9, 6, 2, 1], [14, 5, 1, 2], [2, 8, 3, 1], [7, 10, 1, 1], [12, 10, 2, 2], [0, 13, 1, 2], [4, 13, 3, 1], [9, 14, 2, 1]]),
+];
 
 const LOGO: &[u8] = include_bytes!("../../javascript/build/icon.png");
 /// Screenshots of our own game, to try the app with.
@@ -128,6 +155,13 @@ struct App {
     preview: Vec<(TextureHandle, [usize; 4])>,
     preview_zoom: f32,
     logo: TextureHandle,
+    title: TextureHandle,
+    wall: TextureHandle,
+    paper: TextureHandle,
+    /// How much of the original covers the map, from the left: 0 to 1.
+    split: f32,
+    /// The part that shows in a small window.
+    tab: &'static str,
     icons: TextureHandle,
     icon_at: HashMap<String, usize>,
     tasks: Sender<Task>,
@@ -170,7 +204,7 @@ impl App {
         let preset = if state.choices.is_empty() { "Everything".into() } else { String::new() };
         let mut app = Self {
             stored: state.to_json(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, original: None, preview: vec![], preview_zoom: 1.0,
-            logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
+            logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), paper: drawing(&ctx, PAPER, 26), split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
             preset, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), scope: Scope::Whole,
         };
         let icons = stored_icons();
@@ -184,8 +218,8 @@ impl App {
         app.set_icons(&ctx, icons);
         app.examples = EXAMPLES.iter().map(|(name, file)| {
             let framing = Settings::default().framing([0.5; 2]);
-            let small = Picture::open(name, file.to_vec()).unwrap().draw(192, 192, &framing, false);
-            ctx.load_texture("example", ColorImage::from_rgba_unmultiplied([192, 192], &small.data), TextureOptions::LINEAR)
+            let small = Picture::open(name, file.to_vec()).unwrap().draw(256, 256, &framing, false);
+            ctx.load_texture("example", ColorImage::from_rgba_unmultiplied([256, 256], &small.data), TextureOptions::LINEAR)
         }).collect();
         app.fix_support();
         ctx.all_styles_mut(style);
@@ -209,14 +243,15 @@ impl App {
     fn set_icons(&mut self, ctx: &Context, real: Icons) {
         let mut all = textures::drawings();
         all.extend(real);
-        const ACROSS: usize = 32;
-        let size = [ACROSS * textures::ICON, all.len().div_ceil(ACROSS) * textures::ICON];
+        let size = [ACROSS * CELL, all.len().div_ceil(ACROSS) * CELL];
         let mut sheet = ColorImage::filled(size, Color32::TRANSPARENT);
         self.icon_at.clear();
         for (i, (id, icon)) in all.into_iter().enumerate() {
-            let (left, top) = (i % ACROSS * textures::ICON, i / ACROSS * textures::ICON);
-            for (p, px) in icon.chunks(4).enumerate() {
-                sheet.pixels[(top + p / textures::ICON) * size[0] + left + p % textures::ICON] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
+            let (left, top) = (i % ACROSS * CELL, i / ACROSS * CELL);
+            for (y, x) in (0..CELL * CELL).map(|p| (p / CELL, p % CELL)) {
+                let inside = |v: usize| v.saturating_sub(1).min(textures::ICON - 1);
+                let px = &icon[(inside(y) * textures::ICON + inside(x)) * 4..][..4];
+                sheet[(left + x, top + y)] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
             }
             self.icon_at.insert(id, i);
         }
@@ -227,10 +262,9 @@ impl App {
         // Behind the icon: neither near-black nor white blocks get lost on it.
         ui.painter().rect_filled(rect, 0.0, color(ui.visuals(), 0xd3dad1, 0x56625b));
         let Some(i) = self.icon_at.get(id) else { return };
-        let cell = vec2(16.0, 16.0) / self.icons.size_vec2();
-        let min = pos2((i % 32) as f32 * cell.x, (i / 32) as f32 * cell.y);
-        // Slightly inside its own cell, so no sliver of the neighbouring icon shows.
-        ui.painter().image(self.icons.id(), rect, Rect::from_min_size(min, cell).shrink2(cell * 0.02), Color32::WHITE);
+        let sheet = self.icons.size_vec2();
+        let min = vec2((i % ACROSS * CELL + 1) as f32, (i / ACROSS * CELL + 1) as f32);
+        ui.painter().image(self.icons.id(), rect, Rect::from_min_size((min / sheet).to_pos2(), Vec2::splat(textures::ICON as f32) / sheet), Color32::WHITE);
     }
 
     // ---- Files ----
@@ -259,6 +293,7 @@ impl App {
                 self.picture_file = name.into();
                 self.center = [0.5; 2];
                 self.state.settings.zoom = 1.0;
+                self.tab = TABS[0];
                 self.changed(ctx);
             }
             Err(e) => self.error = e,
@@ -279,6 +314,7 @@ impl App {
                 self.picture_file = p.picture_name;
                 self.center = p.center;
                 self.preset.clear();
+                self.tab = TABS[0];
                 self.blocks_changed(ctx);
             }
             Err(e) => self.error = e,
@@ -432,17 +468,17 @@ impl App {
             });
             if let Some(name) = picked { self.use_preset(&ctx, name); }
             let own = self.preset.strip_prefix("own:").map(str::to_owned);
-            if ui.add_enabled(own.is_some(), Button::new("Delete")).clicked() {
+            if ui.add_enabled(own.is_some(), Button::new("Delete")).blocky().clicked() {
                 self.state.presets.remove(&own.unwrap());
                 self.preset.clear();
             }
-            if ui.button("Export").clicked() {
+            if ui.button("Export").blocky().clicked() {
                 let name = if self.preset.is_empty() { "blocks" } else { self.preset.trim_start_matches("own:") }.to_owned();
                 let text = self.current_preset().to_file(&name);
                 let clean: String = name.chars().filter(|c| c.is_alphanumeric() || " _-".contains(*c)).collect();
                 self.save_text(&format!("{clean}.json"), &text);
             }
-            if ui.button("Import").clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Preset", &["json"]).pick_file() {
+            if ui.button("Import").blocky().clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Preset", &["json"]).pick_file() {
                 let file = file_name_of(&path);
                 match std::fs::read_to_string(&path).ok().and_then(|t| Preset::from_file(&t, &file)) {
                     Some((name, p)) => { self.state.presets.insert(name.clone(), p); self.use_preset(&ctx, format!("own:{name}")); }
@@ -454,7 +490,7 @@ impl App {
             let field = ui.add(text_field(&mut self.preset_name).hint_text("Name for a new preset").char_limit(40).desired_width(210.0));
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let name = self.preset_name.trim().to_owned();
-            if (ui.add_enabled(!name.is_empty(), Button::new("Save preset")).clicked() || enter) && !name.is_empty() {
+            if (ui.add_enabled(!name.is_empty(), Button::new("Save preset")).blocky().clicked() || enter) && !name.is_empty() {
                 self.state.presets.insert(name.clone(), self.current_preset());
                 self.preset = format!("own:{name}");
                 self.preset_name.clear();
@@ -462,7 +498,7 @@ impl App {
         });
         ui.collapsing("Block textures", |ui| {
             ui.weak(format!("The app gets the real textures straight from Mojang when it first starts ({:.1} MB, once). Like any download, Mojang sees your internet address, but nothing about your picture.", textures::download_mb()));
-            if ui.button("Show drawings until I restart").clicked() {
+            if ui.button("Show drawings until I restart").blocky().clicked() {
                 self.choices += 1;
                 self.applied = self.choices;
                 self.texture_note.clear();
@@ -473,7 +509,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for (name, folder) in [("Minecraft Launcher", r".minecraft\versions"), ("Modrinth", r"ModrinthApp\meta\versions"), ("Prism", r"PrismLauncher\libraries\com\mojang\minecraft"), ("Somewhere else", "")] {
                     let start = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(folder)).filter(|p| p.is_dir());
-                    if ui.add_enabled(folder.is_empty() || start.is_some(), Button::new(name)).on_disabled_hover_text("Not found on this computer").clicked() {
+                    if ui.add_enabled(folder.is_empty() || start.is_some(), Button::new(name)).blocky().on_disabled_hover_text("Not found on this computer").clicked() {
                         let mut dialog = rfd::FileDialog::new().add_filter("Minecraft game file", &["jar"]);
                         if let Some(start) = start.filter(|_| !folder.is_empty()) { dialog = dialog.set_directory(start); }
                         if let Some(path) = dialog.pick_file() { self.open_path(&ctx, &path); }
@@ -493,7 +529,7 @@ impl App {
             let found: Vec<String> = self.state.settings.version().blocks.iter().filter(|b| name_of(&b.id).to_lowercase().contains(&wanted) && !self.state.banned.contains(&b.id)).map(|b| b.id.clone()).take(8).collect();
             if found.is_empty() { ui.weak("No block with that name in this version."); }
             ui.horizontal_wrapped(|ui| for id in found {
-                if ui.button(format!("+ {}", name_of(&id))).clicked() {
+                if ui.button(format!("+ {}", name_of(&id))).blocky().clicked() {
                     self.state.banned.push(id);
                     self.ban.clear();
                     self.preset.clear();
@@ -503,7 +539,7 @@ impl App {
         }
         let mut allow = None;
         ui.horizontal_wrapped(|ui| for (i, id) in self.state.banned.iter().enumerate() {
-            if ui.button(format!("{} ×", name_of(id))).on_hover_text("Allow this block again").clicked() { allow = Some(i); }
+            if ui.button(format!("{} ×", name_of(id))).blocky().on_hover_text("Allow this block again").clicked() { allow = Some(i); }
         });
         if let Some(i) = allow { self.state.banned.remove(i); self.blocks_changed(&ctx); }
     }
@@ -569,7 +605,8 @@ impl App {
             ui.painter().rect_stroke(rect.expand(1.0), 3.0, ring, StrokeKind::Outside);
         }
         let name = id.map_or("Off: do not use this color".into(), name_of);
-        r.on_hover_text(if banned { format!("{name} (never used)") } else { name }).clicked()
+        if r.hovered() || r.has_focus() { r.show_tooltip_text(if banned { format!("{name} (never used)") } else { name }); }
+        r.clicked()
     }
 
     // ---- Settings ----
@@ -579,7 +616,6 @@ impl App {
         let before = self.state.settings.clone();
         ui.heading("Settings");
         let s = &mut self.state.settings;
-        ui.label(RichText::new("Map").size(12.0).color(quiet(ui.visuals())));
         row(ui, "Version", |ui| {
             ComboBox::from_id_salt("version").selected_text(version_name(&s.version)).width(130.0).show_ui(ui, |ui| for v in versions() {
                 ui.selectable_value(&mut s.version, v.id.clone(), version_name(&v.id));
@@ -590,57 +626,65 @@ impl App {
             ui.label("×");
             ui.add(DragValue::new(&mut s.columns).range(1..=100)).on_hover_text("Maps wide. Drag, or click to type.");
         });
-        combo(ui, "Fit", &mut s.fit, &FITS);
-        match s.fit {
-            Fit::Crop => row(ui, "Zoom", |ui| { ui.add(Slider::new(&mut s.zoom, 1.0..=8.0).step_by(0.05).fixed_decimals(2)); }),
-            Fit::Pad => row(ui, "Bar color", |ui| { ui.color_edit_button_srgb(&mut s.bars); }),
-            Fit::Stretch => {}
-        }
-        row(ui, "Map grid", |ui| { toggle(ui, &mut s.map_grid); });
-        row(ui, "Chunk grid", |ui| { toggle(ui, &mut s.chunk_grid); });
-        group(ui, "Building");
         combo(ui, "Staircasing", &mut s.stair, &STAIRS);
-        match s.stair {
-            Stair::Full => { ui.weak("Not buildable with blocks. Works only as a map file on a server or world you control."); }
-            Stair::Off => {}
-            _ => row(ui, "Max height", |ui| { ui.add(DragValue::new(&mut s.max_height).range(2..=384)); }),
-        }
-        combo(ui, "Add blocks under", &mut s.under_all, &UNDERS);
-        row(ui, "Block to add", |ui| {
-            ComboBox::from_id_salt("support").selected_text(name_of(&s.support)).width(130.0).show_ui(ui, |ui| {
-                for b in s.version().blocks.iter().filter(|b| b.kind == 0 && !self.state.banned.contains(&b.id)) { ui.selectable_value(&mut s.support, b.id.clone(), name_of(&b.id)); }
-            });
-        });
-        group(ui, "Colors");
-        combo(ui, "Color matching", &mut s.matching, &MATCHES);
+        if s.stair == Stair::Full { ui.weak("Not buildable with blocks. Works only as a map file on a server or world you control."); }
         combo(ui, "Dithering", &mut s.dither, &DITHERS);
-        row(ui, "Dither strength", |ui| { ui.add(Slider::new(&mut s.strength, 0..=100)); });
-        ui.collapsing("Image preprocessing", |ui| {
+        row(ui, "Show on a wall", |ui| { toggle(ui, &mut s.wall); });
+        CollapsingHeader::new("More settings").show_unindented(ui, |ui| {
+            group(ui, "Map");
+            combo(ui, "Fit", &mut s.fit, &FITS);
+            match s.fit {
+                Fit::Crop => row(ui, "Zoom", |ui| { ui.add(Slider::new(&mut s.zoom, 1.0..=8.0).step_by(0.05).fixed_decimals(2)); }),
+                Fit::Pad => row(ui, "Bar color", |ui| { ui.color_edit_button_srgb(&mut s.bars); }),
+                Fit::Stretch => {}
+            }
+            row(ui, "Map grid", |ui| { toggle(ui, &mut s.map_grid); });
+            row(ui, "Chunk grid", |ui| { toggle(ui, &mut s.chunk_grid); });
+            group(ui, "Building");
+            if matches!(s.stair, Stair::Classic | Stair::Valley) { row(ui, "Max height", |ui| { ui.add(DragValue::new(&mut s.max_height).range(2..=384)); }); }
+            combo(ui, "Add blocks under", &mut s.under_all, &UNDERS);
+            row(ui, "Block to add", |ui| {
+                ComboBox::from_id_salt("support").selected_text(name_of(&s.support)).width(130.0).show_ui(ui, |ui| {
+                    for b in s.version().blocks.iter().filter(|b| b.kind == 0 && !self.state.banned.contains(&b.id)) { ui.selectable_value(&mut s.support, b.id.clone(), name_of(&b.id)); }
+                });
+            });
+            group(ui, "Colors");
+            combo(ui, "Color matching", &mut s.matching, &MATCHES);
+            row(ui, "Dither strength", |ui| { ui.add(Slider::new(&mut s.strength, 0..=100)); });
             for (i, name) in ["Brightness", "Contrast", "Saturation"].into_iter().enumerate() { row(ui, name, |ui| { ui.add(Slider::new(&mut s.sliders[i], -100..=100)); }); }
-            if ui.button("Reset").clicked() { s.sliders = [0; 3]; }
+            if ui.button("Reset").blocky().clicked() { s.sliders = [0; 3]; }
             combo(ui, "See-through parts", &mut s.fill, &[(false, "", "Leave empty"), (true, "", "Fill with a color")]);
             if s.fill { row(ui, "Fill color", |ui| { ui.color_edit_button_srgb(&mut s.fill_color); }); }
+            group(ui, "Saving");
+            row(ui, "One file per map (ZIP)", |ui| { toggle(ui, &mut s.split); });
+            row(ui, "First map number", |ui| { ui.add(DragValue::new(&mut s.first_map).range(0..=2_000_000_000)); });
         });
-        group(ui, "Saving");
-        row(ui, "One file per map (ZIP)", |ui| { toggle(ui, &mut s.split); });
-        row(ui, "First map number", |ui| { ui.add(DragValue::new(&mut s.first_map).range(0..=2_000_000_000)); });
         let maps = s.columns * s.rows;
         if maps > BIG_BUILD { ui.weak(format!("{maps} maps is a very large build: at least {} blocks. It can also take a while to preview.", thousands(maps as u64 * 16384))); }
 
         // Some settings only change the view or the next save.
-        let still = |s: &Settings| Settings { map_grid: false, chunk_grid: false, split: false, first_map: 0, ..s.clone() };
+        let still = |s: &Settings| Settings { map_grid: false, chunk_grid: false, wall: false, split: false, first_map: 0, ..s.clone() };
         if self.state.settings.version != before.version { self.blocks_changed(&ctx); }
         else if still(&self.state.settings) != still(&before) { self.changed(&ctx); }
 
     }
 
+    fn settings_and_saves(&mut self, ui: &mut Ui) {
+        Panel::bottom("saves").frame(Frame::new().inner_margin(Margin { top: 10, ..Margin::ZERO })).show_inside(ui, |ui| self.save_buttons(ui));
+        side(ui, "settings", |ui| self.settings_panel(ui));
+    }
+    fn materials_and_guide(&mut self, ui: &mut Ui, card: Frame) {
+        wide_card(ui, card, |ui| self.materials(ui));
+        if self.made.as_ref().is_some_and(|m| m.build.is_some()) { wide_card(ui, card, |ui| self.guide(ui)); }
+    }
+
     fn save_buttons(&mut self, ui: &mut Ui) {
         let made = self.made.clone().filter(|_| self.build_at.is_none() && self.status != "Working…");
         let blocks = made.as_ref().is_some_and(|m| m.build.is_some());
-        let button = |ui: &mut Ui, on: bool, text: &str| ui.add_enabled_ui(on, |ui| ui.add_sized([ui.available_width(), 32.0], Button::new(text))).inner.clicked();
+        let button = |ui: &mut Ui, on: bool, text: &str| ui.add_enabled_ui(on, |ui| ui.add_sized([ui.available_width(), 32.0], Button::new(text))).inner.blocky().clicked();
         let mut wanted = None;
         let main = Button::new(RichText::new("Save .litematic").color(on_accent(ui.visuals()))).fill(accent(ui.visuals()));
-        if ui.add_enabled_ui(blocks, |ui| ui.add_sized([ui.available_width(), 34.0], main)).inner.clicked() { wanted = Some(Format::Litematic); }
+        if ui.add_enabled_ui(blocks, |ui| ui.add_sized([ui.available_width(), 34.0], main)).inner.blocky().clicked() { wanted = Some(Format::Litematic); }
         if button(ui, blocks, "Save .nbt") { wanted = Some(Format::Nbt); }
         if button(ui, made.is_some(), "Save map file (.dat)") { wanted = Some(Format::Dat); }
         let png = button(ui, made.is_some(), "Save preview (.png)");
@@ -664,27 +708,20 @@ impl App {
         let ctx = ui.ctx().clone();
         if pick_area(ui, if self.picture.is_none() { 150.0 } else { 66.0 }).clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() { self.open_path(&ctx, &path); }
         self.example_buttons(ui);
-        if !self.error.is_empty() { ui.label(RichText::new(&self.error).color(ui.visuals().error_fg_color).strong()); }
-        ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Paste").on_hover_text("Use the picture on the clipboard").clicked() { self.paste(&ctx); }
-            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| ui.label(&self.status));
-        }));
         if self.picture.is_none() { return; } // the start is all there is to see
 
         ui.horizontal(|ui| {
             ui.strong("In-game map");
-            if ui.button("−").on_hover_text("Make preview smaller").clicked() { self.preview_zoom = (self.preview_zoom / 1.5).max(1.0); }
-            if ui.button("+").on_hover_text("Make preview bigger").clicked() { self.preview_zoom = (self.preview_zoom * 1.5).min(16.0); }
-            ui.label(&self.hover);
+            if ui.button("−").blocky().on_hover_text("Make preview smaller").clicked() { self.preview_zoom = (self.preview_zoom / 1.5).max(1.0); }
+            if ui.button("+").blocky().on_hover_text("Make preview bigger").clicked() { self.preview_zoom = (self.preview_zoom * 1.5).min(16.0); }
+            if self.hover.is_empty() { ui.weak("Drag the white line to see the original"); } else { ui.label(&self.hover); }
         });
         self.map_view(ui);
-        ui.collapsing("Compare settings", |ui| self.styles(ui));
-        ui.horizontal(|ui| {
-            ui.strong("Original");
-            if self.state.settings.fit == Fit::Crop { ui.weak("drag to move, scroll to zoom"); }
+        ui.collapsing("Original picture", |ui| {
+            if self.state.settings.fit == Fit::Crop { ui.weak("Drag to move, scroll to zoom."); }
+            self.original_view(ui);
         });
-        self.original_view(ui);
-        if self.made.as_ref().is_some_and(|m| m.build.is_some()) { self.guide(ui); }
+        ui.collapsing("Compare settings", |ui| self.styles(ui));
     }
 
     fn example_buttons(&mut self, ui: &mut Ui) {
@@ -723,10 +760,26 @@ impl App {
         let shape = self.made.as_ref().map_or(1.0, |m| m.height as f32 / m.width as f32);
         const EDGE: f32 = 10.0;
         let room = ui.available_width() - 14.0 - 2.0 * EDGE;
-        let width = whole_map_width(room, shape);
+        let window = ui.ctx().content_rect().height();
+        let tall = (window - 300.0).max(window * 0.6);
+        let on_wall = self.state.settings.wall;
+        let around = if on_wall { vec2(room * 0.14, tall * 0.11) } else { Vec2::ZERO };
+        let width = whole_map_width(room - 2.0 * around.x, tall - 2.0 * around.y, shape);
         let size = vec2(width, width * shape) * self.preview_zoom;
-        ui.horizontal_top(|ui| { ui.add_space(((room - size.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(width * shape + 14.0).scroll_source(containers::scroll_area::ScrollSource::ALL).show(ui, |ui| {
-            let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+        let mut outer = size + 2.0 * around;
+        if on_wall { outer.x = outer.x.max(room); }
+        ui.horizontal_top(|ui| { ui.add_space(((room - outer.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(width * shape + 2.0 * around.y + 14.0).scroll_source(containers::scroll_area::ScrollSource::ALL).show(ui, |ui| {
+            let (all, r) = ui.allocate_exact_size(outer, Sense::hover());
+            let rect = Rect::from_center_size(all.center(), size);
+            if on_wall {
+                // One map covers one block, as in the game. Very small ones are drawn bigger, or there would be thousands.
+                let mut block = size.x * MAP as f32 / self.made.as_ref().map_or(MAP, |m| m.width) as f32;
+                while block < 24.0 { block *= 2.0; }
+                tiles(ui, &self.wall, all, rect.min, block);
+                ui.painter().add(Shadow { offset: [0, 6], blur: 16, spread: 6, color: Color32::from_black_alpha(130) }.as_shape(rect, 0));
+                ui.painter().rect_filled(rect.expand(5.0), 0.0, Color32::from_rgb(0x5d, 0x40, 0x23));
+                ui.painter().rect_filled(rect.expand(3.0), 0.0, Color32::from_rgb(0x8a, 0x62, 0x38));
+            }
             empty_background(ui, rect);
             let Some(made) = &self.made else { return };
             let scale = size.x / made.width as f32;
@@ -740,7 +793,7 @@ impl App {
             };
             if self.state.settings.chunk_grid { lines(16, Stroke::new(1.0_f32, Color32::from_black_alpha(150))); }
             if self.state.settings.map_grid { lines(MAP, Stroke::new(2.0_f32, Color32::from_rgb(0xff, 0x3b, 0x30))); }
-            if let Some(p) = r.hover_pos() {
+            if let Some(p) = r.hover_pos().filter(|p| rect.contains(*p)) {
                 let at = (p - rect.min) / scale;
                 let (x, z) = ((at.x.max(0.0) as usize).min(made.width - 1), (at.y.max(0.0) as usize).min(made.height - 1));
                 let what = match &made.build {
@@ -749,13 +802,14 @@ impl App {
                 };
                 self.hover = format!("Column {}, row {}: {what}", x + 1, z + 1);
             }
+            if let Some(original) = &self.original { before_after(ui, rect, original, &mut self.split); }
         })); });
     }
 
     fn original_view(&mut self, ui: &mut Ui) {
         let Some(texture) = &self.original else { return };
         let full = texture.size_vec2();
-        let size = full * (ui.available_width() / full.x).min(420.0 / full.y);
+        let size = full * (ui.available_width() / full.x).min(ui.ctx().content_rect().height() * 0.45 / full.y);
         let (rect, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
         empty_background(ui, rect);
         ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -783,7 +837,6 @@ impl App {
     }
 
     fn guide(&mut self, ui: &mut Ui) {
-        ui.separator();
         ui.heading("Build guide");
         ui.label("The top edge of the picture is north. In the game, press F3 to see your coordinates and the direction you face.");
         ui.horizontal_wrapped(|ui| for (i, (name, low, high)) in [("Build near X", -30_000_000, 30_000_000), ("Z", -30_000_000, 30_000_000), ("Lowest block at Y", -64, 319)].into_iter().enumerate() {
@@ -858,9 +911,9 @@ impl App {
             ui.add(text_field(&mut self.parts_search).hint_text("Search materials").desired_width(130.0));
             let on = !parts.is_empty();
             let text = |s: &Self| parts.iter().map(|p| format!("[{}] {}: {} ({})\r\n", if ticked(s, p) { "x" } else { " " }, name_of(&p.id), p.count, amount(p))).collect::<String>();
-            if ui.add_enabled(on, Button::new("Copy")).clicked() { ui.ctx().copy_text(text(self)); self.status = "Copied the materials list.".into(); }
-            if ui.add_enabled(on, Button::new("TXT")).clicked() { let t = text(self); self.save_text(&format!("{base}_materials.txt"), &t); }
-            if ui.add_enabled(on, Button::new("CSV")).clicked() {
+            if ui.add_enabled(on, Button::new("Copy")).blocky().clicked() { ui.ctx().copy_text(text(self)); self.status = "Copied the materials list.".into(); }
+            if ui.add_enabled(on, Button::new("TXT")).blocky().clicked() { let t = text(self); self.save_text(&format!("{base}_materials.txt"), &t); }
+            if ui.add_enabled(on, Button::new("CSV")).blocky().clicked() {
                 let mut t = String::from("Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected\r\n");
                 for p in &parts {
                     let stacks = p.count as f64 / p.stack as f64;
@@ -868,7 +921,7 @@ impl App {
                 }
                 self.save_text(&format!("{base}_materials.csv"), &t);
             }
-            if ui.add_enabled(on, Button::new("Untick all")).clicked() { self.state.ticked.clear(); }
+            if ui.add_enabled(on, Button::new("Untick all")).blocky().clicked() { self.state.ticked.clear(); }
         });
         ui.weak(match self.scope {
             _ if parts.is_empty() => "Nothing to build yet.".into(),
@@ -907,12 +960,14 @@ impl App {
         }));
     }
 
-    fn header(&mut self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui, wide: bool) {
         let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.image((self.logo.id(), vec2(32.0, 32.0)));
-            ui.heading(RichText::new("Map Art Generator").strong());
-            ui.weak("Your picture stays on this computer.").on_hover_text("Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.");
+            ui.add(Image::new((self.title.id(), self.title.size_vec2() * 3.0)).tint(ui.visuals().strong_text_color()));
+            const PRIVATE: &str = "Your picture stays on this computer.";
+            const NOTE: &str = "Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.";
+            if wide { ui.weak(PRIVATE).on_hover_text(NOTE); } else { ui.end_row(); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let before = self.state.theme.clone();
                 let names = [("light dark", "Like the computer"), ("light", "Light"), ("dark", "Dark")];
@@ -920,8 +975,8 @@ impl App {
                 ComboBox::from_id_salt("theme").selected_text(shown).show_ui(ui, |ui| for (key, name) in names { ui.selectable_value(&mut self.state.theme, key.into(), name); });
                 if self.state.theme != before { self.apply_theme(&ctx); }
                 ui.label("Theme");
-                if ui.button("Open project").clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Project", &["json"]).pick_file() { self.open_project(&ctx, &path); }
-                if ui.add_enabled(self.picture.is_some(), Button::new("Save project")).clicked() && let Some(p) = self.picture.clone() {
+                if ui.button("Open project").blocky().clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Project", &["json"]).pick_file() { self.open_project(&ctx, &path); }
+                if ui.add_enabled(self.picture.is_some(), Button::new("Save project")).blocky().clicked() && let Some(p) = self.picture.clone() {
                     let text = self.state.to_project(&self.picture_file, &p.file, self.center);
                     self.save_text(&format!("{}.mapart.json", p.name), &text);
                 }
@@ -959,26 +1014,113 @@ impl App {
         if !typing && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command))) { self.paste(&ctx); }
 
         ui.painter().rect_filled(ctx.content_rect(), 0.0, color(ui.visuals(), 0xe3e8e1, 0x121614));
+        let wide = ctx.content_rect().width() >= 1100.0;
+        tiles(ui, &self.paper, ctx.content_rect(), Pos2::ZERO, 64.0);
         let card = card(ui.visuals());
-        // The gaps between the cards.
-        let first = card.outer_margin(Margin { left: 12, right: 6, top: 12, bottom: 12 });
-        let middle = card.outer_margin(Margin { left: 6, right: 6, top: 12, bottom: 12 });
-        let last = card.outer_margin(Margin { left: 6, right: 12, top: 12, bottom: 12 });
-        Panel::top("header").frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(16, 9))).show_inside(ui, |ui| self.header(ui));
-        // In a small window the lists get narrower, so the map always has room.
-        const SETTINGS: f32 = 310.0;
-        const EDGES: f32 = 48.0; // a smallest size does not count the margins of the card
-        let room = ui.available_width() - SETTINGS - 300.0;
-        Panel::left("blocks").frame(first).show_separator_line(false).default_size(390.0).size_range(270.0 - EDGES..=(room - 440.0).clamp(270.0, 620.0)).show_inside(ui, |ui| side(ui, "blocks", |ui| self.blocks_panel(ui)));
-        Panel::right("materials").frame(last).show_separator_line(false).default_size(440.0).size_range(300.0 - EDGES..=(room - 270.0).clamp(300.0, 560.0)).show_inside(ui, |ui| side(ui, "materials", |ui| self.materials(ui)));
-        Panel::right("settings").frame(middle).show_separator_line(false).default_size(SETTINGS).size_range(SETTINGS - EDGES..=SETTINGS).show_inside(ui, |ui| {
-            Panel::bottom("saves").frame(Frame::new().inner_margin(Margin { top: 10, ..Margin::ZERO })).show_inside(ui, |ui| self.save_buttons(ui));
-            side(ui, "settings", |ui| self.settings_panel(ui));
-        });
-        CentralPanel::default().frame(middle).show_inside(ui, |ui| side(ui, "pictures", |ui| self.pictures(ui)));
+        let bar = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(16, 9));
+        Panel::top("header").frame(bar).show_inside(ui, |ui| self.header(ui, wide));
+        Panel::top("messages").frame(Frame::new().inner_margin(Margin { left: 16, right: 16, top: 7, bottom: 0 })).show_separator_line(false).show_inside(ui, |ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Paste").blocky().on_hover_text("Use the picture on the clipboard").clicked() { self.paste(&ctx); }
+            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| if self.error.is_empty() { ui.label(&self.status) } else { ui.label(RichText::new(&self.error).color(ui.visuals().error_fg_color).strong()) });
+        }));
+        if wide {
+            // The gaps between the cards.
+            const SETTINGS: f32 = 310.0;
+            const EDGES: f32 = 48.0; // a smallest size does not count the margins of the card
+            let most = (ui.available_width() - SETTINGS - 480.0).clamp(270.0, 460.0); // the map always has room
+            Panel::left("blocks").frame(card.outer_margin(Margin { left: 12, right: 6, top: 8, bottom: 12 })).show_separator_line(false).default_size(340.0).size_range(270.0 - EDGES..=most).show_inside(ui, |ui| side(ui, "blocks", |ui| self.blocks_panel(ui)));
+            Panel::right("settings").frame(card.outer_margin(Margin { left: 6, right: 12, top: 8, bottom: 12 })).show_separator_line(false).default_size(SETTINGS).size_range(SETTINGS - EDGES..=SETTINGS).show_inside(ui, |ui| self.settings_and_saves(ui));
+            CentralPanel::default().frame(Frame::new().outer_margin(Margin { left: 6, right: 6, top: 8, bottom: 12 })).show_inside(ui, |ui| side(ui, "middle", |ui| {
+                wide_card(ui, card, |ui| self.pictures(ui));
+                self.materials_and_guide(ui, card);
+            }));
+        } else {
+            // A small window shows one part at a time.
+            Panel::bottom("tabs").frame(bar).show_inside(ui, |ui| ui.columns(TABS.len(), |columns| for (ui, name) in columns.iter_mut().zip(TABS) {
+                let on = self.tab == name;
+                let text = RichText::new(name).color(if on { on_accent(ui.visuals()) } else { ui.visuals().text_color() });
+                let button = if on { Button::new(text).fill(accent(ui.visuals())) } else { Button::new(text) };
+                if ui.add_sized([ui.available_width(), 36.0], button).blocky().clicked() { self.tab = name; }
+            }));
+            let edges = Margin { left: 12, right: 12, top: 8, bottom: 12 };
+            let frame = if self.tab == "Materials" { Frame::new() } else { card };
+            CentralPanel::default().frame(frame.outer_margin(edges)).show_inside(ui, |ui| match self.tab {
+                "Blocks" => side(ui, "blocks", |ui| self.blocks_panel(ui)),
+                "Settings" => self.settings_and_saves(ui),
+                "Materials" => side(ui, "materials", |ui| self.materials_and_guide(ui, card)),
+                _ => side(ui, "pictures", |ui| self.pictures(ui)),
+            });
+        }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) { ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop"))).rect_stroke(ctx.content_rect().shrink(4.0), 0.0, Stroke::new(3.0_f32, accent(ui.visuals())), StrokeKind::Inside); }
         if !ctx.input(|i| i.pointer.any_down()) { self.remember(); }
     }
+}
+
+/// The parts of the app in a small window.
+const TABS: [&str; 4] = ["Picture", "Blocks", "Settings", "Materials"];
+fn wide_card(ui: &mut Ui, card: Frame, add: impl FnOnce(&mut Ui)) {
+    card.show(ui, |ui| { ui.set_width(ui.available_width()); add(ui); });
+    ui.add_space(5.0);
+}
+/// The darker lower edge that makes a button look like a block.
+trait Blocky { fn blocky(self) -> Self; }
+impl Blocky for Response {
+    fn blocky(self) -> Self {
+        let down = self.is_pointer_button_down_on();
+        let edge = Rect::from_min_max(pos2(self.rect.left() + 1.0, self.rect.bottom() - 3.0), self.rect.max - vec2(1.0, 0.0));
+        if !down { self.ctx.layer_painter(self.layer_id).with_clip_rect(self.interact_rect).rect_filled(edge, 0.0, Color32::from_black_alpha(if self.enabled() { 50 } else { 20 })); }
+        self
+    }
+}
+fn title() -> ColorImage {
+    ColorImage::new([TITLE[0].len(), TITLE.len()], TITLE.iter().flat_map(|row| row.bytes()).map(|b| if b == b'#' { Color32::WHITE } else { Color32::TRANSPARENT }).collect())
+}
+fn drawing(ctx: &Context, drawing: Drawing, alpha: u8) -> TextureHandle {
+    let mut image = ColorImage::filled([16, 16], Color32::TRANSPARENT);
+    for (color, parts) in drawing {
+        let [_, r, g, b] = color.to_be_bytes();
+        for [x, y, w, h] in *parts { for y in *y..y + h { for x in *x..x + w { image[(x, y)] = Color32::from_rgba_unmultiplied(r, g, b, alpha); } } }
+    }
+    ctx.load_texture("drawing", image, TextureOptions::NEAREST)
+}
+/// Covers the visible part of an area with copies of a drawing, one of them starting at `from`.
+fn tiles(ui: &Ui, texture: &TextureHandle, area: Rect, from: Pos2, side: f32) {
+    let seen = area.intersect(ui.clip_rect());
+    if !seen.is_positive() { return; }
+    let nth = |v: f32| (v / side).floor() as i32;
+    let mut mesh = Mesh::with_texture(texture.id());
+    for y in nth(seen.top() - from.y)..=nth(seen.bottom() - from.y) {
+        for x in nth(seen.left() - from.x)..=nth(seen.right() - from.x) {
+            mesh.add_rect_with_uv(Rect::from_min_size(from + vec2(x as f32, y as f32) * side, Vec2::splat(side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+    }
+    ui.painter().with_clip_rect(seen).add(mesh);
+}
+/// The original over the left part of the map, up to a line that can be dragged or moved with the arrow keys.
+fn before_after(ui: &mut Ui, map: Rect, original: &TextureHandle, split: &mut f32) {
+    let line_at = |split: f32| map.left() + map.width() * split;
+    let handle = ui.interact(Rect::from_center_size(pos2(line_at(*split), map.center().y), vec2(32.0, map.height())), Id::new("split"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
+    if handle.clicked() || handle.dragged() { handle.request_focus(); }
+    if handle.dragged() && let Some(p) = handle.interact_pointer_pos() { *split = (p.x - map.left()) / map.width(); }
+    if handle.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(handle.id, EventFilter { horizontal_arrows: true, ..Default::default() }));
+        ui.input(|i| for (key, step) in [(Key::ArrowLeft, -0.02), (Key::ArrowRight, 0.02)] { if i.key_pressed(key) { *split += step; } });
+    }
+    *split = split.clamp(0.0, 1.0);
+    let x = line_at(*split);
+    if *split > 0.0 {
+        let covered = Rect::from_min_max(map.min, pos2(x, map.bottom()));
+        empty_background(ui, covered);
+        ui.painter().image(original.id(), covered, Rect::from_min_max(pos2(0.0, 0.0), pos2(*split, 1.0)), Color32::WHITE);
+    }
+    let seen = map.intersect(ui.clip_rect());
+    let painter = ui.painter().with_clip_rect(seen);
+    let grip = pos2(x, seen.center().y);
+    let fill = if handle.has_focus() || handle.hovered() { accent(ui.visuals()) } else { Color32::WHITE };
+    painter.vline(x, map.y_range(), Stroke::new(6.0_f32, Color32::from_black_alpha(150)));
+    painter.rect_filled(Rect::from_center_size(grip, vec2(16.0, 48.0)), 0.0, Color32::from_black_alpha(150));
+    painter.vline(x, map.y_range(), Stroke::new(4.0_f32, fill));
+    painter.rect_filled(Rect::from_center_size(grip, vec2(12.0, 44.0)), 0.0, fill);
 }
 
 fn side(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
@@ -1034,7 +1176,7 @@ fn combo<T: PartialEq + Copy>(ui: &mut Ui, name: &str, value: &mut T, list: &[(T
     });
 }
 /// Width of the map at the smallest zoom, where all of it shows. `shape` is its height divided by its width.
-fn whole_map_width(room: f32, shape: f32) -> f32 { room.min(686.0 / shape) }
+fn whole_map_width(room: f32, tall: f32, shape: f32) -> f32 { room.min(tall / shape) }
 /// A picture to click, with its name below it.
 fn picture_button(ui: &mut Ui, texture: &TextureHandle, size: Vec2, name: &str, on: bool) -> Response {
     let text = if name.is_empty() { 0.0 } else { 20.0 };
@@ -1088,7 +1230,7 @@ fn main() {
     let settings = egui_software_backend::SoftwareBackendAppConfiguration::new()
         .title(Some("Map Art Generator (Rust)".into()))
         .inner_size(Some(vec2(1500.0, 900.0)))
-        .min_inner_size(Some(vec2(1180.0, 500.0)))
+        .min_inner_size(Some(vec2(480.0, 500.0)))
         .icon(Some(Arc::new(IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() })));
     if let Err(e) = egui_software_backend::run_app_with_software_backend(settings, App::new) {
         rfd::MessageDialog::new().set_title("Map Art Generator").set_description(format!("The window could not be opened: {e}")).show();

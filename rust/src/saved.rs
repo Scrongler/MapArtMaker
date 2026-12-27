@@ -28,6 +28,8 @@ pub struct Settings {
     pub bars: [u8; 3],
     pub map_grid: bool,
     pub chunk_grid: bool,
+    /// Shows the map as it hangs in the game.
+    pub wall: bool,
     pub stair: Stair,
     pub max_height: i32,
     pub under_all: bool,
@@ -45,7 +47,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: versions()[0].id.clone(), columns: 1, rows: 1, fit: Fit::Crop, zoom: 1.0, bars: [0; 3], map_grid: true, chunk_grid: false,
+            version: versions()[0].id.clone(), columns: 1, rows: 1, fit: Fit::Crop, zoom: 1.0, bars: [0; 3], map_grid: true, chunk_grid: false, wall: false,
             stair: Stair::Off, max_height: 384, under_all: false, support: "cobblestone".into(), matching: Match::Oklab, dither: Dither::Floyd,
             strength: 100, sliders: [0; 3], fill: false, fill_color: [255; 3], split: false, first_map: 0,
         }
@@ -71,7 +73,7 @@ impl Settings {
         let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
         json!({
             "version": self.version, "columns": self.columns.to_string(), "rows": self.rows.to_string(), "fit": key_of(&FITS, self.fit),
-            "zoom": self.zoom.to_string(), "padColor": hex(self.bars), "mapGrid": self.map_grid, "chunkGrid": self.chunk_grid, "stair": key_of(&STAIRS, self.stair),
+            "zoom": self.zoom.to_string(), "padColor": hex(self.bars), "mapGrid": self.map_grid, "chunkGrid": self.chunk_grid, "wall": self.wall, "stair": key_of(&STAIRS, self.stair),
             "maxHeight": self.max_height.to_string(), "under": key_of(&UNDERS, self.under_all), "support": self.support, "match": key_of(&MATCHES, self.matching),
             "dither": key_of(&DITHERS, self.dither), "strength": self.strength.to_string(), "brightness": self.sliders[0].to_string(),
             "contrast": self.sliders[1].to_string(), "saturation": self.sliders[2].to_string(), "fill": if self.fill { "color" } else { "empty" },
@@ -112,6 +114,7 @@ impl Settings {
         color(text("fillColor"), &mut self.fill_color);
         flag("mapGrid", &mut self.map_grid);
         flag("chunkGrid", &mut self.chunk_grid);
+        flag("wall", &mut self.wall);
         flag("split", &mut self.split);
     }
 }
@@ -226,7 +229,7 @@ mod tests {
     fn changed() -> State {
         let mut s = State::default();
         s.settings = Settings {
-            version: "1.21.4".into(), columns: 3, rows: 2, fit: Fit::Pad, zoom: 2.35, bars: [1, 2, 3], map_grid: false, chunk_grid: true, stair: Stair::Valley, max_height: 40,
+            version: "1.21.4".into(), columns: 3, rows: 2, fit: Fit::Pad, zoom: 2.35, bars: [1, 2, 3], map_grid: false, chunk_grid: true, wall: true, stair: Stair::Valley, max_height: 40,
             under_all: true, support: "stone".into(), matching: Match::Rgb, dither: Dither::Bayer4, strength: 55, sliders: [5, -6, 7], fill: true, fill_color: [9, 8, 7], split: true, first_map: 12,
         };
         s.choices = [(8, Some("white_carpet".to_string())), (9, None)].into();

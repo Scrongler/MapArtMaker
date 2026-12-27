@@ -19,6 +19,7 @@ const presetSelect = $<HTMLSelectElement>('preset');
 const scope = $<HTMLSelectElement>('scope');
 const status = $('status'), errorBox = $('error'), hover = $('hover');
 const original = $<HTMLCanvasElement>('original'), preview = $<HTMLCanvasElement>('preview');
+const before = $<HTMLCanvasElement>('before'), split = $<HTMLInputElement>('split'), tip = $('block-tip');
 const view = $('view'), sheet = $('sheet');
 const theme = $<HTMLSelectElement>('theme');
 const saveButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-format]')];
@@ -55,6 +56,7 @@ worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
   shown = { result: r, tops: r.build && topBlocks(r.build) };
   drawColors(preview, r);
   sheet.style.setProperty('--shape', String(r.width / r.height));
+  sheet.style.setProperty('--wall-block', `${100 / 7 / (r.width / MAP)}% ${100 / 7 / (r.height / MAP)}%`); // one map covers one block, as in the game
   listScopes();
   showGuide();
   saveButtons.forEach((b) => (b.disabled = !r.build && (b.dataset.format === 'litematic' || b.dataset.format === 'nbt')));
@@ -93,6 +95,7 @@ async function load(file: File | undefined): Promise<void> {
     compareBox.hidden = false;
     center = { x: 0.5, y: 0.5 };
     field('zoom').value = '1';
+    showTab('pictures');
     changed();
   } catch {
     showError(`"${file.name}" could not be opened as a picture. Use a PNG, JPG, WEBP or GIF file.`);
@@ -155,6 +158,7 @@ function changed() {
     $(id).hidden = !on;
     $(id).style.backgroundSize = `${100 / across}% ${100 / down}%`;
   }
+  view.classList.toggle('on-wall', field('wall').checked);
   const warning = $('size-warning');
   warning.hidden = maps <= BIG_BUILD;
   warning.textContent = `${maps} maps is a very large build: at least ${(maps * MAP * MAP).toLocaleString('en')} blocks. It can also take a while to preview.`;
@@ -166,6 +170,8 @@ function changed() {
   original.width = Math.max(1, Math.round((512 * columns) / long));
   original.height = Math.max(1, Math.round((512 * rows) / long));
   drawPicture(original, picture.bitmap);
+  [before.width, before.height] = [original.width, original.height];
+  before.getContext('2d')!.drawImage(original, 0, 0);
   errorBox.hidden = true;
   status.textContent = 'Working…';
   saveButtons.forEach((b) => (b.disabled = true));
@@ -348,7 +354,7 @@ function showPalette() {
 function option(color: number, id: string, name: string, checked: boolean, off: boolean) {
   const label = document.createElement('label'), input = document.createElement('input');
   Object.assign(input, { type: 'radio', name: `color${color}`, value: id, checked, disabled: off, ariaLabel: name });
-  label.title = off ? `${name} (never used)` : name;
+  label.dataset.tip = off ? `${name} (never used)` : name;
   label.dataset.name = name.toLowerCase();
   label.className = off ? 'banned' : id ? '' : 'none';
   if (id) label.style.backgroundImage = `url(${icon(id, color)})`;
@@ -453,8 +459,15 @@ $('palette').onchange = (e) => {
 };
 for (const event of ['pointerover', 'focusin']) $('palette').addEventListener(event, (e) => {
   const label = (e.target as HTMLElement).closest('label');
-  if (label) $('block-name').textContent = label.title;
+  tip.hidden = !label;
+  if (!label) return;
+  tip.textContent = label.dataset.tip!;
+  const box = label.getBoundingClientRect(), below = box.bottom + 6;
+  tip.style.left = `${Math.min(box.left, document.documentElement.clientWidth - tip.offsetWidth - 8)}px`;
+  tip.style.top = `${below + tip.offsetHeight > innerHeight ? box.top - tip.offsetHeight - 6 : below}px`;
 });
+for (const event of ['pointerleave', 'focusout']) $('palette').addEventListener(event, () => (tip.hidden = true));
+addEventListener('scroll', () => (tip.hidden = true), true); // true: also when only the block list scrolls
 $('search').oninput = search;
 $<HTMLFormElement>('ban-form').onsubmit = (e) => {
   e.preventDefault();
@@ -526,6 +539,9 @@ function setPreviewZoom(zoom: number) {
 }
 $('zoom-in').onclick = () => setPreviewZoom(previewZoom * 1.5);
 $('zoom-out').onclick = () => setPreviewZoom(previewZoom / 1.5);
+
+split.oninput = () => sheet.style.setProperty('--split', `${split.value}%`);
+split.addEventListener('pointerdown', (e) => e.stopPropagation()); // or the map would move along
 
 function listScopes() {
   const maps = shown?.result.parts.maps ?? [], before = scope.value;
@@ -725,6 +741,15 @@ saveButtons.forEach((b) => {
     send({ type: 'export', id: nextId++, format: format as Format, split: field('split').checked, firstMap: number('firstMap'), name });
   };
 });
+
+// ---- Tabs, only visible on small screens ----
+
+const tabs = [...document.querySelectorAll<HTMLButtonElement>('#tabs button')];
+function showTab(name: string) {
+  document.querySelector('main')!.dataset.tab = name;
+  for (const b of tabs) b.ariaPressed = String(b.dataset.tab === name);
+}
+for (const b of tabs) b.onclick = () => { showTab(b.dataset.tab!); scrollTo(0, 0); };
 
 // ---- Input ----
 
