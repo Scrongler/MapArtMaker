@@ -1,0 +1,1093 @@
+//! The window. Everything slow happens on a second thread, so it never freezes.
+#![windows_subsystem = "windows"]
+use egui::*;
+use map_art_generator::{build::*, data::*, jobs::*, picture::*, quantize::{Dither, Match, Stair}, saved::*, textures};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod window_test;
+
+const MAX_MAPS: u32 = 256;
+const BIG_BUILD: u32 = 16;
+const READING: &str = "Reading textures…";
+/// Largest texture piece; the preview of a big build is cut into these.
+const TILE: usize = 1024;
+/// The parchment edge of a map, as in the app's icon.
+const PARCHMENT: Color32 = Color32::from_rgb(0xd6, 0xbe, 0x96);
+const PARCHMENT_EDGE: Color32 = Color32::from_rgb(0xa9, 0x8d, 0x62);
+
+/// The website's colors: one for the light theme, one for the dark.
+fn color(v: &Visuals, light: u32, dark: u32) -> Color32 {
+    let [_, r, g, b] = if v.dark_mode { dark } else { light }.to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+fn accent(v: &Visuals) -> Color32 { color(v, 0x1f6b4a, 0x6cc79b) }
+fn on_accent(v: &Visuals) -> Color32 { color(v, 0xffffff, 0x10201a) }
+fn quiet(v: &Visuals) -> Color32 { color(v, 0x536058, 0x9daba3) }
+fn line(v: &Visuals) -> Stroke { Stroke::new(1.0_f32, color(v, 0xcbd3ca, 0x323c37)) }
+fn off(v: &Visuals) -> Color32 { color(v, 0xc2321d, 0xf0806c) }
+
+fn style(s: &mut Style) {
+    let v = &mut s.visuals;
+    let (panel, raised, ink) = (color(v, 0xf7f9f5, 0x1b211e), color(v, 0xffffff, 0x262e2a), color(v, 0x1a231e, 0xe6ece7));
+    (v.panel_fill, v.window_fill, v.extreme_bg_color) = (panel, panel, raised);
+    v.faint_bg_color = color(v, 0xeef2ec, 0x212824);
+    v.window_stroke = line(v);
+    v.weak_text_color = Some(quiet(v));
+    v.selection.bg_fill = accent(v);
+    v.selection.stroke.color = on_accent(v);
+    v.slider_trailing_fill = true;
+    let (line, quiet) = (line(v), quiet(v));
+    for (w, stroke) in [(&mut v.widgets.noninteractive, line), (&mut v.widgets.inactive, line), (&mut v.widgets.hovered, Stroke::new(1.0_f32, quiet)), (&mut v.widgets.active, Stroke::new(1.0_f32, quiet)), (&mut v.widgets.open, Stroke::new(1.0_f32, quiet))] {
+        (w.weak_bg_fill, w.bg_fill, w.bg_stroke, w.corner_radius, w.expansion) = (raised, line.color, stroke, CornerRadius::same(5), 0.0);
+        w.fg_stroke.color = ink;
+    }
+    s.spacing.item_spacing = vec2(7.0, 7.0);
+    s.spacing.button_padding = vec2(9.0, 4.0);
+    s.spacing.interact_size.y = 27.0;
+    s.spacing.scroll = style::ScrollStyle::solid();
+}
+/// A panel of its own, like the cards on the website.
+fn card(v: &Visuals) -> Frame { Frame::new().fill(v.panel_fill).stroke(line(v)).corner_radius(10).inner_margin(14) }
+fn parchment() -> Frame { Frame::new().fill(PARCHMENT).stroke(Stroke::new(1.0_f32, PARCHMENT_EDGE)).corner_radius(3) }
+
+const LOGO: &[u8] = include_bytes!("../../javascript/build/icon.png");
+/// Screenshots of our own game, to try the app with.
+const EXAMPLES: [(&str, &[u8]); 3] = [
+    ("Hot air balloon.jpg", include_bytes!("../../javascript/src/examples/balloon.jpg")),
+    ("Street with a big tree.jpg", include_bytes!("../../javascript/src/examples/street.jpg")),
+    ("Willow tree.jpg", include_bytes!("../../javascript/src/examples/willow.jpg")),
+];
+const STYLES: [(Dither, Match); 6] = [
+    (Dither::Floyd, Match::Oklab), (Dither::Atkinson, Match::Oklab), (Dither::Bayer4, Match::Oklab),
+    (Dither::None, Match::Oklab), (Dither::Floyd, Match::Cielab), (Dither::Floyd, Match::Rgb),
+];
+
+type Icons = BTreeMap<String, textures::Icon>;
+
+enum Task {
+    Build(u64, Box<Job>),
+    Save { made: Arc<Made>, name: String, format: Format, split: bool, first_map: u32, path: PathBuf },
+    /// The number of the user's choice, and their game file.
+    Textures(u64, PathBuf),
+}
+enum Done {
+    Built(u64, Result<Arc<Made>, String>),
+    Saved(Result<String, String>),
+    /// The choice is 0 for the automatic download.
+    Textures(u64, Result<(Icons, String), String>),
+    Compared(u64, Vec<Made>),
+}
+
+fn work(tasks: Receiver<Task>, done: Sender<Done>, ctx: Context) {
+    let mut waiting = vec![];
+    while let Some(task) = waiting.pop().or_else(|| tasks.recv().ok()) {
+        waiting.splice(0..0, tasks.try_iter().collect::<Vec<_>>().into_iter().rev());
+        // Only the newest settings matter.
+        if matches!(task, Task::Build(..)) && waiting.iter().any(|t| matches!(t, Task::Build(..))) { continue; }
+        let result = match task {
+            Task::Build(id, job) => Done::Built(id, run(&job).map(Arc::new)),
+            Task::Save { made, name, format, split, first_map, path } => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                Done::Saved(save(&made, &name, format, split, first_map, now).and_then(|bytes| write_file(&path, &bytes)))
+            }
+            Task::Textures(choice, path) => Done::Textures(
+                choice,
+                std::fs::read(&path).ok().and_then(textures::from_game_file).map(|icons| (icons, file_name_of(&path)))
+                    .ok_or_else(|| format!("\"{}\" is not a Minecraft game file with block textures. Pick the .jar from a version folder.", file_name_of(&path))),
+            ),
+        };
+        if done.send(result).is_err() { return; }
+        ctx.request_repaint();
+    }
+}
+
+fn file_name_of(path: &Path) -> String { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
+fn write_file(path: &Path, bytes: &[u8]) -> Result<String, String> {
+    std::fs::write(path, bytes).map(|_| format!("Saved {}.", file_name_of(path))).map_err(|e| format!("\"{}\" could not be saved: {e}", file_name_of(path)))
+}
+fn data_folder() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("APPDATA")?).join("map-art-generator-rust")) }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sort { Name, Count, Stacks }
+#[derive(Clone, Copy, PartialEq)]
+enum Scope { Whole, Most, Map(usize) }
+
+struct App {
+    state: State,
+    stored: String,
+    picture: Option<Arc<Picture>>,
+    picture_file: String,
+    center: [f64; 2],
+    made: Option<Arc<Made>>,
+    original: Option<TextureHandle>,
+    preview: Vec<(TextureHandle, [usize; 4])>,
+    preview_zoom: f32,
+    logo: TextureHandle,
+    icons: TextureHandle,
+    icon_at: HashMap<String, usize>,
+    tasks: Sender<Task>,
+    done: Receiver<Done>,
+    /// For work on threads of its own.
+    done_sender: Sender<Done>,
+    /// The user's texture choices are numbered from 1, so a slow download (0) never replaces a newer choice.
+    choices: u64,
+    /// Number of the choice that is showing now.
+    applied: u64,
+    texture_note: String,
+    /// Empty once a picture is open.
+    examples: Vec<TextureHandle>,
+    compared: Vec<TextureHandle>,
+    /// The job that `compared` belongs to, or is being made for.
+    compare_job: u64,
+    last_job: u64,
+    /// When the next build starts, once things settle.
+    build_at: Option<Instant>,
+    error: String,
+    status: String,
+    hover: String,
+    preset: String,
+    preset_name: String,
+    search: String,
+    ban: String,
+    parts_search: String,
+    sort: (Sort, bool),
+    scope: Scope,
+}
+
+impl App {
+    fn new(ctx: Context) -> Self {
+        let (tasks, task_queue) = channel();
+        let (done_sender, done) = channel();
+        let (worker_ctx, worker_done) = (ctx.clone(), done_sender.clone());
+        std::thread::spawn(move || work(task_queue, worker_done, worker_ctx));
+        let state = data_folder().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok()).map_or_else(State::default, |t| State::from_json(&t));
+        let blank = ctx.load_texture("icons", ColorImage::filled([1, 1], Color32::TRANSPARENT), TextureOptions::NEAREST);
+        let preset = if state.choices.is_empty() { "Everything".into() } else { String::new() };
+        let mut app = Self {
+            stored: state.to_json(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, original: None, preview: vec![], preview_zoom: 1.0,
+            logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
+            preset, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), scope: Scope::Whole,
+        };
+        let icons = stored_icons();
+        if icons.is_empty() {
+            let (done, ctx) = (app.done_sender.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = done.send(Done::Textures(0, textures::from_mojang().map(|icons| (icons, String::new()))));
+                ctx.request_repaint();
+            });
+        }
+        app.set_icons(&ctx, icons);
+        app.examples = EXAMPLES.iter().map(|(name, file)| {
+            let framing = Settings::default().framing([0.5; 2]);
+            let small = Picture::open(name, file.to_vec()).unwrap().draw(192, 192, &framing, false);
+            ctx.load_texture("example", ColorImage::from_rgba_unmultiplied([192, 192], &small.data), TextureOptions::LINEAR)
+        }).collect();
+        app.fix_support();
+        ctx.all_styles_mut(style);
+        // Windows' own font, read from this computer. Without it the built-in one is used.
+        if let Some(font) = std::env::var_os("SystemRoot").and_then(|w| std::fs::read(Path::new(&w).join("Fonts\\segoeui.ttf")).ok()) {
+            let mut fonts = FontDefinitions::default();
+            fonts.font_data.insert("Segoe UI".into(), Arc::new(FontData::from_owned(font)));
+            fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "Segoe UI".into());
+            ctx.set_fonts(fonts);
+        }
+        app.apply_theme(&ctx);
+        if let Some(path) = std::env::args_os().nth(1) { app.open_path(&ctx, Path::new(&path)); }
+        app
+    }
+
+    fn apply_theme(&self, ctx: &Context) {
+        ctx.set_theme(match self.state.theme.as_str() { "light" => ThemePreference::Light, "dark" => ThemePreference::Dark, _ => ThemePreference::System });
+    }
+
+    /// Real textures where there are any, drawings for the rest.
+    fn set_icons(&mut self, ctx: &Context, real: Icons) {
+        let mut all = textures::drawings();
+        all.extend(real);
+        const ACROSS: usize = 32;
+        let size = [ACROSS * textures::ICON, all.len().div_ceil(ACROSS) * textures::ICON];
+        let mut sheet = ColorImage::filled(size, Color32::TRANSPARENT);
+        self.icon_at.clear();
+        for (i, (id, icon)) in all.into_iter().enumerate() {
+            let (left, top) = (i % ACROSS * textures::ICON, i / ACROSS * textures::ICON);
+            for (p, px) in icon.chunks(4).enumerate() {
+                sheet.pixels[(top + p / textures::ICON) * size[0] + left + p % textures::ICON] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
+            }
+            self.icon_at.insert(id, i);
+        }
+        self.icons = ctx.load_texture("icons", sheet, TextureOptions::NEAREST);
+    }
+
+    fn paint_icon(&self, ui: &Ui, rect: Rect, id: &str) {
+        // Behind the icon: neither near-black nor white blocks get lost on it.
+        ui.painter().rect_filled(rect, 0.0, color(ui.visuals(), 0xd3dad1, 0x56625b));
+        let Some(i) = self.icon_at.get(id) else { return };
+        let cell = vec2(16.0, 16.0) / self.icons.size_vec2();
+        let min = pos2((i % 32) as f32 * cell.x, (i / 32) as f32 * cell.y);
+        // Slightly inside its own cell, so no sliver of the neighbouring icon shows.
+        ui.painter().image(self.icons.id(), rect, Rect::from_min_size(min, cell).shrink2(cell * 0.02), Color32::WHITE);
+    }
+
+    // ---- Files ----
+
+    fn open_path(&mut self, ctx: &Context, path: &Path) {
+        let name = file_name_of(path);
+        match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+            Some("jar") => {
+                self.status = READING.into();
+                self.error.clear();
+                self.choices += 1;
+                let _ = self.tasks.send(Task::Textures(self.choices, path.into()));
+            }
+            Some("json") => self.open_project(ctx, path),
+            _ => match std::fs::read(path) {
+                Ok(bytes) => self.open_picture(ctx, &name, bytes),
+                Err(e) => self.error = format!("\"{name}\" could not be read: {e}"),
+            },
+        }
+    }
+
+    fn open_picture(&mut self, ctx: &Context, name: &str, bytes: Vec<u8>) {
+        match Picture::open(name, bytes) {
+            Ok(p) => {
+                self.picture = Some(Arc::new(p));
+                self.picture_file = name.into();
+                self.center = [0.5; 2];
+                self.state.settings.zoom = 1.0;
+                self.changed(ctx);
+            }
+            Err(e) => self.error = e,
+        }
+    }
+
+    fn open_project(&mut self, ctx: &Context, path: &Path) {
+        let mut next = self.state.clone();
+        let opened = std::fs::read_to_string(path).ok().and_then(|text| next.open_project(&text));
+        let Some(p) = opened else {
+            self.error = format!("\"{}\" is not a project saved by this app.", file_name_of(path));
+            return;
+        };
+        match Picture::open(&p.picture_name, p.picture) {
+            Ok(picture) => {
+                self.state = next;
+                self.picture = Some(Arc::new(picture));
+                self.picture_file = p.picture_name;
+                self.center = p.center;
+                self.preset.clear();
+                self.blocks_changed(ctx);
+            }
+            Err(e) => self.error = e,
+        }
+    }
+
+    /// Asks where to save. Returns None when the user cancels.
+    fn ask_save(&self, name: &str) -> Option<PathBuf> {
+        let kind = name.rsplit_once('.').map_or("", |(_, k)| k).to_owned();
+        rfd::FileDialog::new().set_file_name(name).add_filter(&kind, &[&kind]).save_file()
+    }
+    fn save_text(&mut self, name: &str, text: &str) {
+        if let Some(path) = self.ask_save(name) {
+            match write_file(&path, text.as_bytes()) { Ok(s) => self.status = s, Err(e) => self.error = e }
+        }
+    }
+
+    fn paste(&mut self, ctx: &Context) {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else { return };
+        if let Ok(files) = clipboard.get().file_list() {
+            if let Some(path) = files.first() { self.open_path(ctx, path); }
+        } else if let Ok(img) = clipboard.get_image() {
+            let mut png = std::io::Cursor::new(vec![]);
+            let done = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()).is_some_and(|i| i.write_to(&mut png, image::ImageFormat::Png).is_ok());
+            if done { self.open_picture(ctx, "pasted.png", png.into_inner()); }
+        } else {
+            self.error = "There is no picture on the clipboard.".into();
+        }
+    }
+
+    // ---- Changes ----
+
+    fn fix_support(&mut self) {
+        if let Ok(b) = resolve_support(self.state.settings.version(), &self.state.settings.support, &self.state.banned) { self.state.settings.support = b.id.clone(); }
+    }
+    fn blocks_changed(&mut self, ctx: &Context) {
+        self.fix_support();
+        self.changed(ctx);
+    }
+
+    /// Call after any change: redraws the original now and rebuilds the map once things settle.
+    fn changed(&mut self, ctx: &Context) {
+        let s = &self.state.settings;
+        let Some(p) = &self.picture else { return };
+        self.examples.clear();
+        let (w, h) = (s.columns as f64, s.rows as f64);
+        if s.fit == Fit::Crop { self.center = p.crop(w / h, &s.framing(self.center)).1; }
+        let long = w.max(h);
+        let size = [w, h].map(|v| ((512.0 * v / long).round() as usize).max(1));
+        let shown = p.draw(size[0], size[1], &s.framing(self.center), true);
+        self.original = Some(ctx.load_texture("original", ColorImage::from_rgba_unmultiplied(size, &shown.data), TextureOptions::LINEAR));
+        self.error.clear();
+        self.status = "Working…".into();
+        self.last_job += 1; // anything still running is out of date
+        self.build_at = Some(Instant::now() + Duration::from_millis(150));
+        ctx.request_repaint_after(Duration::from_millis(160));
+    }
+
+    fn start_build(&mut self) {
+        let s = self.state.settings.clone();
+        let maps = s.columns * s.rows;
+        if maps > MAX_MAPS {
+            self.clear_result();
+            self.status.clear();
+            self.error = format!("{} × {} is {maps} maps. This app can make up to {MAX_MAPS} at once, so split the picture into parts.", s.columns, s.rows);
+            return;
+        }
+        let Some(job) = self.job(s.columns as usize * MAP, s.rows as usize * MAP) else { return };
+        let _ = self.tasks.send(Task::Build(self.last_job, Box::new(job)));
+    }
+
+    /// The picture at the given size, with all current settings.
+    fn job(&self, width: usize, height: usize) -> Option<Job> {
+        let s = &self.state.settings;
+        Some(Job {
+            picture: self.picture.clone()?, framing: s.framing(self.center), width, height, version: s.version(), choices: self.state.choices.clone(),
+            banned: self.state.banned.clone(), support: s.support.clone(), sliders: s.sliders.map(|v| v as f64), options: s.options(),
+        })
+    }
+
+    /// Makes the picture in every style, never bigger than one map, so it stays quick for any map size.
+    fn start_compare(&mut self, ctx: &Context) {
+        let (w, h) = (self.state.settings.columns as f64, self.state.settings.rows as f64);
+        let [w, h] = [w, h].map(|v| ((MAP as f64 * v / w.max(h)).round() as usize).max(1));
+        let Some(job) = self.job(w, h) else { return };
+        self.compare_job = self.last_job;
+        let (id, done, ctx) = (self.last_job, self.done_sender.clone(), ctx.clone());
+        // Its own thread, so it never waits for a big build. When it fails, the build shows the reason.
+        std::thread::spawn(move || {
+            let _ = done.send(Done::Compared(id, compare(&job, &STYLES).unwrap_or_default()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn clear_result(&mut self) {
+        self.made = None;
+        self.preview.clear();
+        self.scope = Scope::Whole;
+    }
+
+    fn finish(&mut self, ctx: &Context, done: Done) {
+        match done {
+            Done::Built(id, _) if id != self.last_job => {} // older settings finished late
+            Done::Built(_, Err(e)) => { self.clear_result(); self.status.clear(); self.error = e; }
+            Done::Built(_, Ok(made)) => {
+                self.preview.clear();
+                for y in (0..made.height).step_by(TILE) {
+                    for x in (0..made.width).step_by(TILE) {
+                        let (w, h) = (TILE.min(made.width - x), TILE.min(made.height - y));
+                        self.preview.push((map_texture(ctx, &made, [x, y, w, h]), [x, y, w, h]));
+                    }
+                }
+                self.status = match &made.build {
+                    Some(b) => format!("Ready. {} wide, {} high, {} long, with the extra north row.", b.size[0], b.size[1], b.size[2]),
+                    None => "Ready. These colors can only be saved as a map file.".into(),
+                };
+                if let Scope::Map(i) = self.scope && i >= made.parts.maps.len() { self.scope = Scope::Whole; }
+                self.made = Some(made);
+            }
+            Done::Saved(Ok(s)) => self.status = s,
+            Done::Compared(id, all) => if id == self.last_job { self.compared = all.iter().map(|m| map_texture(ctx, m, [0, 0, m.width, m.height])).collect(); }
+            Done::Textures(choice, _) if choice < self.applied => if self.status == READING { self.status.clear(); } // a newer choice is showing already
+            Done::Textures(0, Err(e)) => self.texture_note = e,
+            Done::Textures(choice, Ok((icons, name))) => {
+                self.applied = choice;
+                self.texture_note.clear();
+                if choice > 0 { self.status = format!("Using {} real textures from {name}.", icons.len()); }
+                store_icons(&icons);
+                self.set_icons(ctx, icons);
+            }
+            Done::Saved(Err(e)) | Done::Textures(_, Err(e)) => { self.status.clear(); self.error = e; }
+        }
+    }
+
+    // ---- Block selection ----
+
+    fn blocks_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        ui.heading("Block selection");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preset");
+            let mut picked = None;
+            let shown = if self.preset.is_empty() { "Custom" } else { self.preset.trim_start_matches("own:") };
+            ComboBox::from_id_salt("preset").selected_text(shown).show_ui(ui, |ui| {
+                for name in PRESETS { if ui.selectable_label(self.preset == name, name).clicked() { picked = Some(name.to_owned()); } }
+                if !self.state.presets.is_empty() { ui.separator(); ui.weak("Saved by you"); }
+                for name in self.state.presets.keys() {
+                    let key = format!("own:{name}");
+                    if ui.selectable_label(self.preset == key, name).clicked() { picked = Some(key); }
+                }
+            });
+            if let Some(name) = picked { self.use_preset(&ctx, name); }
+            let own = self.preset.strip_prefix("own:").map(str::to_owned);
+            if ui.add_enabled(own.is_some(), Button::new("Delete")).clicked() {
+                self.state.presets.remove(&own.unwrap());
+                self.preset.clear();
+            }
+            if ui.button("Export").clicked() {
+                let name = if self.preset.is_empty() { "blocks" } else { self.preset.trim_start_matches("own:") }.to_owned();
+                let text = self.current_preset().to_file(&name);
+                let clean: String = name.chars().filter(|c| c.is_alphanumeric() || " _-".contains(*c)).collect();
+                self.save_text(&format!("{clean}.json"), &text);
+            }
+            if ui.button("Import").clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Preset", &["json"]).pick_file() {
+                let file = file_name_of(&path);
+                match std::fs::read_to_string(&path).ok().and_then(|t| Preset::from_file(&t, &file)) {
+                    Some((name, p)) => { self.state.presets.insert(name.clone(), p); self.use_preset(&ctx, format!("own:{name}")); }
+                    None => self.error = format!("\"{file}\" is not a preset saved by this app."),
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let field = ui.add(text_field(&mut self.preset_name).hint_text("Name for a new preset").char_limit(40).desired_width(210.0));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let name = self.preset_name.trim().to_owned();
+            if (ui.add_enabled(!name.is_empty(), Button::new("Save preset")).clicked() || enter) && !name.is_empty() {
+                self.state.presets.insert(name.clone(), self.current_preset());
+                self.preset = format!("own:{name}");
+                self.preset_name.clear();
+            }
+        });
+        ui.collapsing("Block textures", |ui| {
+            ui.weak(format!("The app gets the real textures straight from Mojang when it first starts ({:.1} MB, once). Like any download, Mojang sees your internet address, but nothing about your picture.", textures::download_mb()));
+            if ui.button("Show drawings until I restart").clicked() {
+                self.choices += 1;
+                self.applied = self.choices;
+                self.texture_note.clear();
+                store_icons(&Icons::new());
+                self.set_icons(&ctx, Icons::new());
+            }
+            ui.weak("Without internet: choose the game file (.jar) from your own Minecraft. It is only read on this computer. Pick your launcher, open the folder of your newest version, and choose the .jar.");
+            ui.horizontal_wrapped(|ui| {
+                for (name, folder) in [("Minecraft Launcher", r".minecraft\versions"), ("Modrinth", r"ModrinthApp\meta\versions"), ("Prism", r"PrismLauncher\libraries\com\mojang\minecraft"), ("Somewhere else", "")] {
+                    let start = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(folder)).filter(|p| p.is_dir());
+                    if ui.add_enabled(folder.is_empty() || start.is_some(), Button::new(name)).on_disabled_hover_text("Not found on this computer").clicked() {
+                        let mut dialog = rfd::FileDialog::new().add_filter("Minecraft game file", &["jar"]);
+                        if let Some(start) = start.filter(|_| !folder.is_empty()) { dialog = dialog.set_directory(start); }
+                        if let Some(path) = dialog.pick_file() { self.open_path(&ctx, &path); }
+                    }
+                }
+            });
+        });
+        ui.add(text_field(&mut self.search).hint_text("Search blocks").desired_width(f32::INFINITY));
+        if !self.texture_note.is_empty() { ui.weak(&self.texture_note); }
+        self.palette(ui);
+
+        ui.add_space(6.0);
+        ui.label("Never use these blocks");
+        let wanted = self.ban.trim().to_lowercase();
+        ui.add(text_field(&mut self.ban).hint_text("Type a block name").desired_width(f32::INFINITY));
+        if !wanted.is_empty() {
+            let found: Vec<String> = self.state.settings.version().blocks.iter().filter(|b| name_of(&b.id).to_lowercase().contains(&wanted) && !self.state.banned.contains(&b.id)).map(|b| b.id.clone()).take(8).collect();
+            if found.is_empty() { ui.weak("No block with that name in this version."); }
+            ui.horizontal_wrapped(|ui| for id in found {
+                if ui.button(format!("+ {}", name_of(&id))).clicked() {
+                    self.state.banned.push(id);
+                    self.ban.clear();
+                    self.preset.clear();
+                    self.blocks_changed(&ctx);
+                }
+            });
+        }
+        let mut allow = None;
+        ui.horizontal_wrapped(|ui| for (i, id) in self.state.banned.iter().enumerate() {
+            if ui.button(format!("{} ×", name_of(id))).on_hover_text("Allow this block again").clicked() { allow = Some(i); }
+        });
+        if let Some(i) = allow { self.state.banned.remove(i); self.blocks_changed(&ctx); }
+    }
+
+    fn current_preset(&self) -> Preset {
+        Preset { choices: self.state.choices.clone(), banned: self.state.banned.clone(), support: self.state.settings.support.clone() }
+    }
+    fn use_preset(&mut self, ctx: &Context, name: String) {
+        if let Some(p) = name.strip_prefix("own:").and_then(|n| self.state.presets.get(n)).cloned() {
+            (self.state.choices, self.state.banned, self.state.settings.support) = (p.choices, p.banned, p.support);
+        } else {
+            let (choices, support) = preset(self.state.settings.version(), &name);
+            (self.state.choices, self.state.settings.support) = (choices, support.into());
+        }
+        self.preset = name;
+        self.blocks_changed(ctx);
+    }
+
+    fn palette(&mut self, ui: &mut Ui) {
+        let version = self.state.settings.version();
+        let chosen = resolve_choices(version, &self.state.choices, &self.state.banned);
+        let words = self.search.trim().to_lowercase();
+        let mut picked = None;
+        for c in 1..COLORS {
+            let blocks: Vec<&Block> = version.blocks.iter().filter(|b| b.color as usize == c && name_of(&b.id).to_lowercase().contains(&words)).collect();
+            if blocks.is_empty() && !(c == WATER && words.is_empty()) { continue; }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 7.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
+                for s in 0..3u8 {
+                    let [r, g, b] = rgb_of(c as u8 * 4 + s);
+                    let part = Rect::from_min_size(rect.min + vec2(0.0, s as f32 * 26.0 / 3.0), vec2(22.0, 26.0 / 3.0));
+                    ui.painter().rect_filled(part, 0.0, Color32::from_rgb(r, g, b));
+                }
+                if c == WATER { ui.weak("Water is left out: it flows away."); return; }
+                if self.choice(ui, None, chosen[c].is_none(), false) { picked = Some((c, None)); }
+                for b in blocks {
+                    let banned = self.state.banned.contains(&b.id);
+                    if self.choice(ui, Some(&b.id), chosen[c] == Some(b), banned) { picked = Some((c, Some(b.id.clone()))); }
+                }
+            });
+        }
+        if let Some((c, id)) = picked {
+            self.state.choices.insert(c as u8, id);
+            self.preset.clear();
+            self.changed(&ui.ctx().clone());
+        }
+    }
+
+    /// One block to pick, or the off switch. Returns true when it was picked.
+    fn choice(&self, ui: &mut Ui, id: Option<&str>, on: bool, banned: bool) -> bool {
+        let (rect, r) = ui.allocate_exact_size(vec2(26.0, 26.0), if banned { Sense::hover() } else { Sense::click() });
+        if ui.is_rect_visible(rect) {
+            match id {
+                Some(id) => self.paint_icon(ui, rect, id),
+                None => { ui.painter().rect(rect, 3.0, ui.visuals().extreme_bg_color, line(ui.visuals()), StrokeKind::Inside); }
+            }
+            if id.is_none() || banned { ui.painter().line_segment([rect.left_bottom() + vec2(3.0, -3.0), rect.right_top() + vec2(-3.0, 3.0)], Stroke::new(2.5_f32, off(ui.visuals()))); }
+            let ring = if on { Stroke::new(2.5_f32, accent(ui.visuals())) } else if r.hovered() || r.has_focus() { Stroke::new(1.5_f32, ui.visuals().strong_text_color()) } else { Stroke::NONE };
+            ui.painter().rect_stroke(rect.expand(1.0), 3.0, ring, StrokeKind::Outside);
+        }
+        let name = id.map_or("Off: do not use this color".into(), name_of);
+        r.on_hover_text(if banned { format!("{name} (never used)") } else { name }).clicked()
+    }
+
+    // ---- Settings ----
+
+    fn settings_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let before = self.state.settings.clone();
+        ui.heading("Settings");
+        let s = &mut self.state.settings;
+        ui.label(RichText::new("Map").size(12.0).color(quiet(ui.visuals())));
+        row(ui, "Version", |ui| {
+            ComboBox::from_id_salt("version").selected_text(version_name(&s.version)).width(130.0).show_ui(ui, |ui| for v in versions() {
+                ui.selectable_value(&mut s.version, v.id.clone(), version_name(&v.id));
+            });
+        });
+        row(ui, "Map size", |ui| {
+            ui.add(DragValue::new(&mut s.rows).range(1..=100)).on_hover_text("Maps high. Drag, or click to type.");
+            ui.label("×");
+            ui.add(DragValue::new(&mut s.columns).range(1..=100)).on_hover_text("Maps wide. Drag, or click to type.");
+        });
+        combo(ui, "Fit", &mut s.fit, &FITS);
+        match s.fit {
+            Fit::Crop => row(ui, "Zoom", |ui| { ui.add(Slider::new(&mut s.zoom, 1.0..=8.0).step_by(0.05).fixed_decimals(2)); }),
+            Fit::Pad => row(ui, "Bar color", |ui| { ui.color_edit_button_srgb(&mut s.bars); }),
+            Fit::Stretch => {}
+        }
+        row(ui, "Map grid", |ui| { toggle(ui, &mut s.map_grid); });
+        row(ui, "Chunk grid", |ui| { toggle(ui, &mut s.chunk_grid); });
+        group(ui, "Building");
+        combo(ui, "Staircasing", &mut s.stair, &STAIRS);
+        match s.stair {
+            Stair::Full => { ui.weak("Not buildable with blocks. Works only as a map file on a server or world you control."); }
+            Stair::Off => {}
+            _ => row(ui, "Max height", |ui| { ui.add(DragValue::new(&mut s.max_height).range(2..=384)); }),
+        }
+        combo(ui, "Add blocks under", &mut s.under_all, &UNDERS);
+        row(ui, "Block to add", |ui| {
+            ComboBox::from_id_salt("support").selected_text(name_of(&s.support)).width(130.0).show_ui(ui, |ui| {
+                for b in s.version().blocks.iter().filter(|b| b.kind == 0 && !self.state.banned.contains(&b.id)) { ui.selectable_value(&mut s.support, b.id.clone(), name_of(&b.id)); }
+            });
+        });
+        group(ui, "Colors");
+        combo(ui, "Color matching", &mut s.matching, &MATCHES);
+        combo(ui, "Dithering", &mut s.dither, &DITHERS);
+        row(ui, "Dither strength", |ui| { ui.add(Slider::new(&mut s.strength, 0..=100)); });
+        ui.collapsing("Image preprocessing", |ui| {
+            for (i, name) in ["Brightness", "Contrast", "Saturation"].into_iter().enumerate() { row(ui, name, |ui| { ui.add(Slider::new(&mut s.sliders[i], -100..=100)); }); }
+            if ui.button("Reset").clicked() { s.sliders = [0; 3]; }
+            combo(ui, "See-through parts", &mut s.fill, &[(false, "", "Leave empty"), (true, "", "Fill with a color")]);
+            if s.fill { row(ui, "Fill color", |ui| { ui.color_edit_button_srgb(&mut s.fill_color); }); }
+        });
+        group(ui, "Saving");
+        row(ui, "One file per map (ZIP)", |ui| { toggle(ui, &mut s.split); });
+        row(ui, "First map number", |ui| { ui.add(DragValue::new(&mut s.first_map).range(0..=2_000_000_000)); });
+        let maps = s.columns * s.rows;
+        if maps > BIG_BUILD { ui.weak(format!("{maps} maps is a very large build: at least {} blocks. It can also take a while to preview.", thousands(maps as u64 * 16384))); }
+
+        // Some settings only change the view or the next save.
+        let still = |s: &Settings| Settings { map_grid: false, chunk_grid: false, split: false, first_map: 0, ..s.clone() };
+        if self.state.settings.version != before.version { self.blocks_changed(&ctx); }
+        else if still(&self.state.settings) != still(&before) { self.changed(&ctx); }
+
+    }
+
+    fn save_buttons(&mut self, ui: &mut Ui) {
+        let made = self.made.clone().filter(|_| self.build_at.is_none() && self.status != "Working…");
+        let blocks = made.as_ref().is_some_and(|m| m.build.is_some());
+        let button = |ui: &mut Ui, on: bool, text: &str| ui.add_enabled_ui(on, |ui| ui.add_sized([ui.available_width(), 32.0], Button::new(text))).inner.clicked();
+        let mut wanted = None;
+        let main = Button::new(RichText::new("Save .litematic").color(on_accent(ui.visuals()))).fill(accent(ui.visuals()));
+        if ui.add_enabled_ui(blocks, |ui| ui.add_sized([ui.available_width(), 34.0], main)).inner.clicked() { wanted = Some(Format::Litematic); }
+        if button(ui, blocks, "Save .nbt") { wanted = Some(Format::Nbt); }
+        if button(ui, made.is_some(), "Save map file (.dat)") { wanted = Some(Format::Dat); }
+        let png = button(ui, made.is_some(), "Save preview (.png)");
+        let (Some(made), Some(picture)) = (made, self.picture.clone()) else { return };
+        if png && let Some(path) = self.ask_save(&format!("{}_map.png", picture.name)) {
+            match write_file(&path, &preview_png(&made)) { Ok(s) => self.status = s, Err(e) => self.error = e }
+        }
+        if let Some(format) = wanted {
+            let (split, first_map) = (self.state.settings.split, self.state.settings.first_map);
+            if let Some(path) = self.ask_save(&file_name(&picture.name, &made, format, split, first_map)) {
+                self.error.clear();
+                self.status = "Saving…".into();
+                let _ = self.tasks.send(Task::Save { made, name: picture.name.clone(), format, split, first_map, path });
+            }
+        }
+    }
+
+    // ---- Pictures ----
+
+    fn pictures(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if pick_area(ui, if self.picture.is_none() { 150.0 } else { 66.0 }).clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() { self.open_path(&ctx, &path); }
+        self.example_buttons(ui);
+        if !self.error.is_empty() { ui.label(RichText::new(&self.error).color(ui.visuals().error_fg_color).strong()); }
+        ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Paste").on_hover_text("Use the picture on the clipboard").clicked() { self.paste(&ctx); }
+            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| ui.label(&self.status));
+        }));
+        if self.picture.is_none() { return; } // the start is all there is to see
+
+        ui.horizontal(|ui| {
+            ui.strong("In-game map");
+            if ui.button("−").on_hover_text("Make preview smaller").clicked() { self.preview_zoom = (self.preview_zoom / 1.5).max(1.0); }
+            if ui.button("+").on_hover_text("Make preview bigger").clicked() { self.preview_zoom = (self.preview_zoom * 1.5).min(16.0); }
+            ui.label(&self.hover);
+        });
+        self.map_view(ui);
+        ui.collapsing("Compare settings", |ui| self.styles(ui));
+        ui.horizontal(|ui| {
+            ui.strong("Original");
+            if self.state.settings.fit == Fit::Crop { ui.weak("drag to move, scroll to zoom"); }
+        });
+        self.original_view(ui);
+        if self.made.as_ref().is_some_and(|m| m.build.is_some()) { self.guide(ui); }
+    }
+
+    fn example_buttons(&mut self, ui: &mut Ui) {
+        if self.examples.is_empty() { return; }
+        ui.label("Or try an example picture:");
+        let mut picked = None;
+        ui.columns(3, |columns| for (i, ui) in columns.iter_mut().enumerate() {
+            let button = |ui: &mut Ui| { let side = ui.available_width(); picture_button(ui, &self.examples[i], vec2(side, side), "", false) };
+            if parchment().inner_margin(5).show(ui, button).inner.on_hover_text(EXAMPLES[i].0.trim_end_matches(".jpg")).clicked() { picked = Some(EXAMPLES[i]); }
+        });
+        if let Some((name, file)) = picked { self.open_picture(&ui.ctx().clone(), name, file.to_vec()); }
+    }
+
+    fn styles(&mut self, ui: &mut Ui) {
+        if self.compare_job != self.last_job && self.build_at.is_none() { self.start_compare(&ui.ctx().clone()); }
+        ui.weak(if self.state.settings.columns * self.state.settings.rows == 1 { "Click the one you like best." } else { "Click the one you like best. These are small versions of the whole picture; the real map has more detail." });
+        let across = ((ui.available_width() / 165.0) as usize).clamp(2, STYLES.len());
+        let mut picked = None;
+        for (row, textures) in self.compared.chunks(across).enumerate() {
+            ui.columns(across, |columns| for (i, (texture, ui)) in textures.iter().zip(columns).enumerate() {
+                let (dither, matching) = STYLES[row * across + i];
+                let name = format!("{}, {}", DITHERS.iter().find(|d| d.0 == dither).unwrap().2, MATCHES.iter().find(|m| m.0 == matching).unwrap().2);
+                let size = vec2(1.0, texture.aspect_ratio().recip()) * ui.available_width();
+                let s = &self.state.settings;
+                if picture_button(ui, texture, size, &name, (s.dither, s.matching) == (dither, matching)).clicked() { picked = Some((dither, matching)); }
+            });
+        }
+        if let Some(style) = picked {
+            (self.state.settings.dither, self.state.settings.matching) = style;
+            self.changed(&ui.ctx().clone());
+        }
+    }
+
+    fn map_view(&mut self, ui: &mut Ui) {
+        self.hover.clear();
+        let shape = self.made.as_ref().map_or(1.0, |m| m.height as f32 / m.width as f32);
+        const EDGE: f32 = 10.0;
+        let room = ui.available_width() - 14.0 - 2.0 * EDGE;
+        let width = whole_map_width(room, shape);
+        let size = vec2(width, width * shape) * self.preview_zoom;
+        ui.horizontal_top(|ui| { ui.add_space(((room - size.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(width * shape + 14.0).scroll_source(containers::scroll_area::ScrollSource::ALL).show(ui, |ui| {
+            let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+            empty_background(ui, rect);
+            let Some(made) = &self.made else { return };
+            let scale = size.x / made.width as f32;
+            for (texture, [x, y, w, h]) in &self.preview {
+                let part = Rect::from_min_size(rect.min + vec2(*x as f32, *y as f32) * scale, vec2(*w as f32, *h as f32) * scale);
+                if ui.is_rect_visible(part) { ui.painter().image(texture.id(), part, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE); }
+            }
+            let lines = |every: usize, stroke: Stroke| {
+                for x in (0..=made.width).step_by(every) { ui.painter().vline(rect.min.x + x as f32 * scale, rect.y_range(), stroke); }
+                for y in (0..=made.height).step_by(every) { ui.painter().hline(rect.x_range(), rect.min.y + y as f32 * scale, stroke); }
+            };
+            if self.state.settings.chunk_grid { lines(16, Stroke::new(1.0_f32, Color32::from_black_alpha(150))); }
+            if self.state.settings.map_grid { lines(MAP, Stroke::new(2.0_f32, Color32::from_rgb(0xff, 0x3b, 0x30))); }
+            if let Some(p) = r.hover_pos() {
+                let at = (p - rect.min) / scale;
+                let (x, z) = ((at.x.max(0.0) as usize).min(made.width - 1), (at.y.max(0.0) as usize).min(made.height - 1));
+                let what = match &made.build {
+                    Some(b) => { let top = made.tops[(z + 1) * made.width + x]; if top.y < 0 { "empty".into() } else { format!("{}, height {}", name_of(&b.palette[top.block as usize].id), top.y) } }
+                    None => format!("color {}", made.colors[z * made.width + x]),
+                };
+                self.hover = format!("Column {}, row {}: {what}", x + 1, z + 1);
+            }
+        })); });
+    }
+
+    fn original_view(&mut self, ui: &mut Ui) {
+        let Some(texture) = &self.original else { return };
+        let full = texture.size_vec2();
+        let size = full * (ui.available_width() / full.x).min(420.0 / full.y);
+        let (rect, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        empty_background(ui, rect);
+        ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        if r.has_focus() { ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0_f32, accent(ui.visuals())), StrokeKind::Outside); }
+        let s = &self.state.settings;
+        let (Some(picture), Fit::Crop) = (&self.picture, s.fit) else { return };
+        if r.clicked() || r.dragged() { r.request_focus(); }
+        let mut by = -r.drag_delta() / size;
+        let mut zoom = 1.0;
+        if r.hovered() {
+            // Taken away from the page, which would scroll too.
+            let turned = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            if turned != 0.0 { zoom = (turned as f64 / 400.0).exp(); }
+        }
+        if r.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(r.id, EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+            ui.input(|i| for (key, step) in [(Key::ArrowLeft, vec2(-0.02, 0.0)), (Key::ArrowRight, vec2(0.02, 0.0)), (Key::ArrowUp, vec2(0.0, -0.02)), (Key::ArrowDown, vec2(0.0, 0.02))] { if i.key_pressed(key) { by += step; } });
+            ui.input(|i| { if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) { zoom = 1.1; } if i.key_pressed(Key::Minus) { zoom = 1.0 / 1.1; } });
+        }
+        if by == Vec2::ZERO && zoom == 1.0 { return; }
+        let ([_, _, w, h], _) = picture.crop(s.columns as f64 / s.rows as f64, &s.framing(self.center));
+        self.center = [self.center[0] + by.x as f64 * w, self.center[1] + by.y as f64 * h];
+        self.state.settings.zoom = (s.zoom * zoom).clamp(1.0, 8.0);
+        self.changed(&ui.ctx().clone());
+    }
+
+    fn guide(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.heading("Build guide");
+        ui.label("The top edge of the picture is north. In the game, press F3 to see your coordinates and the direction you face.");
+        ui.horizontal_wrapped(|ui| for (i, (name, low, high)) in [("Build near X", -30_000_000, 30_000_000), ("Z", -30_000_000, 30_000_000), ("Lowest block at Y", -64, 319)].into_iter().enumerate() {
+            ui.label(name);
+            ui.add(DragValue::new(&mut self.state.place[i]).range(low..=high));
+        });
+        let Some(size) = self.made.as_ref().and_then(|m| m.build.as_ref()).map(|b| b.size) else { return };
+        let g = guide(self.state.place, size[0] / MAP, (size[2] - 1) / MAP, size[1] as i32);
+        let at = |p: &[i32]| p.iter().map(i32::to_string).collect::<Vec<_>>().join(", ");
+        ui.label(format!("Size: {} blocks west to east, {} north to south, {} high.", size[0], size[2], size[1]));
+        if !g.fits { ui.label(RichText::new(format!("At this height the build does not fit in the world. The lowest block must be between Y = -64 and Y = {}.", g.highest)).color(ui.visuals().error_fg_color).strong()); }
+        let first = format!("Load the .litematic in Litematica and set the placement origin to {}. That is the lowest north-west corner. Do not rotate or mirror it.", at(&g.spots[0].file));
+        let mut steps = vec![
+            first.as_str(),
+            "The row along the north edge is only there for shading. It lies just outside the map, but build it too.",
+            "Leave nothing above the build: the map shows the highest block in every spot.",
+            "When it is done, stand in the middle of each map with an empty map in your hand and use it. Walk around until every part is filled in. Do not zoom the map out.",
+            "Lock each map with a glass pane in a cartography table, so later changes do not alter it.",
+        ];
+        if g.spots.len() > 1 { steps.push("Using one file per map? Place each file at the spot in the table, all at the same height. Each one overlaps the last row of the map above with identical blocks, so nothing gets damaged."); }
+        for (i, step) in steps.iter().enumerate() { ui.label(format!("{}. {step}", i + 1)); }
+        ScrollArea::horizontal().id_salt("spots").show(ui, |ui| Grid::new("spots").striped(true).spacing(vec2(18.0, 4.0)).show(ui, |ui| {
+            for head in ["Map", "Covers X", "Covers Z", "Its own file goes at", "Stand here with the empty map"] { ui.strong(head); }
+            ui.end_row();
+            for s in &g.spots {
+                ui.label(format!("Row {}, column {}", s.row + 1, s.column + 1));
+                ui.label(format!("{} to {}", s.x[0], s.x[1]));
+                ui.label(format!("{} to {}", s.z[0], s.z[1]));
+                ui.label(at(&s.file));
+                ui.label(format!("X {}, Z {}", s.middle[0], s.middle[1]));
+                ui.end_row();
+            }
+        }));
+    }
+
+    // ---- Materials ----
+
+    fn materials(&mut self, ui: &mut Ui) {
+        ui.heading("Materials");
+        let made = self.made.clone();
+        let empty = Parts::default();
+        let lists = made.as_ref().map_or(&empty, |m| &m.parts);
+        let columns = made.as_ref().map_or(1, |m| m.width / MAP);
+        let name = |s: Scope| match s { Scope::Whole => "Whole build".into(), Scope::Most => "Most needed for any one map".into(), Scope::Map(i) => format!("Map row {}, column {}", i / columns + 1, i % columns + 1) };
+        ui.horizontal(|ui| {
+            ui.label("Show");
+            ComboBox::from_id_salt("scope").selected_text(name(self.scope)).width(200.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.scope, Scope::Whole, name(Scope::Whole));
+                if lists.maps.len() > 1 {
+                    for s in std::iter::once(Scope::Most).chain((0..lists.maps.len()).map(Scope::Map)) { ui.selectable_value(&mut self.scope, s, name(s)); }
+                }
+            });
+        });
+        let mut parts: Vec<Part> = match self.scope {
+            Scope::Whole => lists.whole.clone(),
+            Scope::Map(i) => lists.maps.get(i).cloned().unwrap_or_default(),
+            Scope::Most => {
+                let mut most: BTreeMap<&str, &Part> = BTreeMap::new();
+                for p in lists.maps.iter().flatten() { most.entry(&p.id).and_modify(|m| if p.count > m.count { *m = p }).or_insert(p); }
+                most.into_values().cloned().collect()
+            }
+        };
+        let (by, down) = self.sort;
+        parts.sort_by(|a, b| {
+            let order = match by { Sort::Name => a.id.cmp(&b.id), Sort::Count => a.count.cmp(&b.count), Sort::Stacks => (a.count as f64 / a.stack as f64).total_cmp(&(b.count as f64 / b.stack as f64)) };
+            if down { order.reverse() } else { order }
+        });
+
+        let ticked = |s: &Self, p: &Part| s.state.ticked.contains(&p.id);
+        let base = self.picture.as_ref().map_or(String::new(), |p| p.name.clone());
+        ui.horizontal_wrapped(|ui| {
+            ui.add(text_field(&mut self.parts_search).hint_text("Search materials").desired_width(130.0));
+            let on = !parts.is_empty();
+            let text = |s: &Self| parts.iter().map(|p| format!("[{}] {}: {} ({})\r\n", if ticked(s, p) { "x" } else { " " }, name_of(&p.id), p.count, amount(p))).collect::<String>();
+            if ui.add_enabled(on, Button::new("Copy")).clicked() { ui.ctx().copy_text(text(self)); self.status = "Copied the materials list.".into(); }
+            if ui.add_enabled(on, Button::new("TXT")).clicked() { let t = text(self); self.save_text(&format!("{base}_materials.txt"), &t); }
+            if ui.add_enabled(on, Button::new("CSV")).clicked() {
+                let mut t = String::from("Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected\r\n");
+                for p in &parts {
+                    let stacks = p.count as f64 / p.stack as f64;
+                    t += &format!("{},minecraft:{},{},{},{stacks:.2},{:.2},{}\r\n", name_of(&p.id), p.id, p.count, p.stack, stacks / 27.0, if ticked(self, p) { "yes" } else { "no" });
+                }
+                self.save_text(&format!("{base}_materials.csv"), &t);
+            }
+            if ui.add_enabled(on, Button::new("Untick all")).clicked() { self.state.ticked.clear(); }
+        });
+        ui.weak(match self.scope {
+            _ if parts.is_empty() => "Nothing to build yet.".into(),
+            Scope::Most => "The most of each block that any single map needs.".into(),
+            scope => format!("{} blocks of {} kinds, {}", thousands(parts.iter().map(|p| p.count as u64).sum()), parts.len(), if scope == Scope::Whole { "with the north row and support blocks" } else { "with its own north row; next to a map above, that row is already built" }),
+        });
+        let words = self.parts_search.trim().to_lowercase();
+        let name_width = (ui.available_width() - 215.0).max(130.0); // the numbers need the rest
+        ScrollArea::horizontal().id_salt("parts").auto_shrink([false, true]).show(ui, |ui| Grid::new("parts").striped(true).num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
+            for (text, key) in [("Block", Some(Sort::Name)), ("Amount", Some(Sort::Count)), ("Stacks", Some(Sort::Stacks)), ("Shulkers", None)] {
+                let Some(key) = key else { ui.strong(text); continue };
+                let arrow = if by != key { "" } else if down { " ⏷" } else { " ⏶" };
+                if ui.add(Button::new(RichText::new(format!("{text}{arrow}")).strong()).frame(false)).on_hover_text("Sort").clicked() { self.sort = (key, if by == key { !down } else { key != Sort::Name }); }
+            }
+            ui.end_row();
+            for p in parts.iter().filter(|p| name_of(&p.id).to_lowercase().contains(&words)) {
+                let mut on = ticked(self, p);
+                ui.horizontal(|ui| {
+                    ui.set_max_width(name_width);
+                    let edge = quiet(ui.visuals());
+                    let box_style = &mut ui.visuals_mut().widgets.inactive;
+                    (box_style.bg_fill, box_style.bg_stroke.color, box_style.corner_radius) = (box_style.weak_bg_fill, edge, CornerRadius::same(3));
+                    let mut changed = ui.checkbox(&mut on, "").on_hover_text("Collected").changed();
+                    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    self.paint_icon(ui, rect, &p.id);
+                    let name = RichText::new(name_of(&p.id));
+                    let name = ui.add(Label::new(if on { name.strikethrough().weak() } else { name }).truncate().sense(Sense::click()));
+                    if name.clicked() { on = !on; changed = true; }
+                    if changed { if on { self.state.ticked.insert(p.id.clone()); } else { self.state.ticked.remove(&p.id); } }
+                });
+                ui.label(thousands(p.count as u64));
+                ui.label(amount(p));
+                ui.label(format!("{:.2}", p.count as f64 / p.stack as f64 / 27.0));
+                ui.end_row();
+            }
+        }));
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.image((self.logo.id(), vec2(32.0, 32.0)));
+            ui.heading(RichText::new("Map Art Generator").strong());
+            ui.weak("Your picture stays on this computer.").on_hover_text("Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let before = self.state.theme.clone();
+                let names = [("light dark", "Like the computer"), ("light", "Light"), ("dark", "Dark")];
+                let shown = names.iter().find(|(k, _)| *k == before).map_or("", |(_, n)| n);
+                ComboBox::from_id_salt("theme").selected_text(shown).show_ui(ui, |ui| for (key, name) in names { ui.selectable_value(&mut self.state.theme, key.into(), name); });
+                if self.state.theme != before { self.apply_theme(&ctx); }
+                ui.label("Theme");
+                if ui.button("Open project").clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Project", &["json"]).pick_file() { self.open_project(&ctx, &path); }
+                if ui.add_enabled(self.picture.is_some(), Button::new("Save project")).clicked() && let Some(p) = self.picture.clone() {
+                    let text = self.state.to_project(&self.picture_file, &p.file, self.center);
+                    self.save_text(&format!("{}.mapart.json", p.name), &text);
+                }
+            });
+        });
+    }
+
+    fn remember(&mut self) {
+        let now = self.state.to_json();
+        if now == self.stored { return; }
+        if let Some(d) = data_folder() { let _ = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join("settings.json"), &now)); }
+        self.stored = now;
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) { self.remember(); }
+}
+
+impl egui_software_backend::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut egui_software_backend::SoftwareBackend) { self.show(ui); }
+}
+
+impl App {
+    fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        while let Ok(done) = self.done.try_recv() { self.finish(&ctx, done); }
+        if self.build_at.is_some_and(|t| Instant::now() >= t) { self.build_at = None; self.start_build(); }
+        else if self.build_at.is_some() { ctx.request_repaint_after(Duration::from_millis(30)); }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
+        if let Some(path) = dropped { self.open_path(&ctx, &path); }
+        // The toolkit swallows Ctrl+V when the clipboard holds a picture, but still reports the key going up.
+        let typing = ctx.memory(|m| m.focused()).is_some_and(|id| TextEdit::load_state(&ctx, id).is_some());
+        if !typing && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command))) { self.paste(&ctx); }
+
+        ui.painter().rect_filled(ctx.content_rect(), 0.0, color(ui.visuals(), 0xe3e8e1, 0x121614));
+        let card = card(ui.visuals());
+        // The gaps between the cards.
+        let first = card.outer_margin(Margin { left: 12, right: 6, top: 12, bottom: 12 });
+        let middle = card.outer_margin(Margin { left: 6, right: 6, top: 12, bottom: 12 });
+        let last = card.outer_margin(Margin { left: 6, right: 12, top: 12, bottom: 12 });
+        Panel::top("header").frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(16, 9))).show_inside(ui, |ui| self.header(ui));
+        // In a small window the lists get narrower, so the map always has room.
+        const SETTINGS: f32 = 310.0;
+        const EDGES: f32 = 48.0; // a smallest size does not count the margins of the card
+        let room = ui.available_width() - SETTINGS - 300.0;
+        Panel::left("blocks").frame(first).show_separator_line(false).default_size(390.0).size_range(270.0 - EDGES..=(room - 440.0).clamp(270.0, 620.0)).show_inside(ui, |ui| side(ui, "blocks", |ui| self.blocks_panel(ui)));
+        Panel::right("materials").frame(last).show_separator_line(false).default_size(440.0).size_range(300.0 - EDGES..=(room - 270.0).clamp(300.0, 560.0)).show_inside(ui, |ui| side(ui, "materials", |ui| self.materials(ui)));
+        Panel::right("settings").frame(middle).show_separator_line(false).default_size(SETTINGS).size_range(SETTINGS - EDGES..=SETTINGS).show_inside(ui, |ui| {
+            Panel::bottom("saves").frame(Frame::new().inner_margin(Margin { top: 10, ..Margin::ZERO })).show_inside(ui, |ui| self.save_buttons(ui));
+            side(ui, "settings", |ui| self.settings_panel(ui));
+        });
+        CentralPanel::default().frame(middle).show_inside(ui, |ui| side(ui, "pictures", |ui| self.pictures(ui)));
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) { ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop"))).rect_stroke(ctx.content_rect().shrink(4.0), 0.0, Stroke::new(3.0_f32, accent(ui.visuals())), StrokeKind::Inside); }
+        if !ctx.input(|i| i.pointer.any_down()) { self.remember(); }
+    }
+}
+
+fn side(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, |ui| add(ui));
+}
+fn logo() -> ColorImage {
+    let small = image::imageops::resize(&image::load_from_memory(LOGO).unwrap().into_rgba8(), 16, 16, image::imageops::FilterType::Nearest);
+    ColorImage::from_rgba_unmultiplied([16, 16], &small)
+}
+/// The start of a new group of settings.
+fn group(ui: &mut Ui, name: &str) {
+    ui.add_space(3.0);
+    ui.separator();
+    ui.label(RichText::new(name).size(12.0).color(quiet(ui.visuals())));
+}
+/// As tall as the buttons next to it.
+fn text_field(text: &mut String) -> TextEdit<'_> { TextEdit::singleline(text).margin(Margin::symmetric(8, 5)) }
+/// An on/off switch.
+fn toggle(ui: &mut Ui, on: &mut bool) {
+    let (rect, mut r) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    if r.clicked() { *on = !*on; r.mark_changed(); }
+    let v = ui.visuals();
+    let (fill, edge, knob) = if *on { (accent(v), accent(v), on_accent(v)) } else { (v.extreme_bg_color, quiet(v), quiet(v)) };
+    ui.painter().rect(rect, 10.0, fill, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    ui.painter().circle_filled(pos2(if *on { rect.right() - 10.0 } else { rect.left() + 10.0 }, rect.center().y), 6.5, knob);
+    if r.hovered() || r.has_focus() { ui.painter().rect_stroke(rect.expand(2.0), 12.0, Stroke::new(1.5_f32, accent(v)), StrokeKind::Outside); }
+}
+/// The big area to click for a picture.
+fn pick_area(ui: &mut Ui, height: f32) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let v = ui.visuals();
+    ui.painter().rect_filled(rect, 4.0, accent(v).gamma_multiply(if r.hovered() || r.has_focus() { 0.18 } else { 0.09 }));
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+    ui.painter().extend(Shape::dashed_line(&corners, Stroke::new(if r.has_focus() { 3.0_f32 } else { 1.5 }, accent(v)), 6.0, 4.0));
+    ui.painter().text(rect.center() - vec2(0.0, 1.0), Align2::CENTER_BOTTOM, "Choose a picture", FontId::proportional(17.0), v.strong_text_color());
+    ui.painter().text(rect.center() + vec2(0.0, 3.0), Align2::CENTER_TOP, "or drop it here, or press Ctrl+V", FontId::proportional(13.0), quiet(v));
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+/// A setting: its name on the left, its control on the right.
+fn row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().slider_width = 90.0;
+            add(ui);
+        });
+    });
+}
+fn combo<T: PartialEq + Copy>(ui: &mut Ui, name: &str, value: &mut T, list: &[(T, &str, &str)]) {
+    row(ui, name, |ui| {
+        let shown = list.iter().find(|(v, ..)| v == value).map_or("", |(_, _, n)| n);
+        ComboBox::from_id_salt(name).selected_text(shown).width(130.0).show_ui(ui, |ui| for (v, _, n) in list { ui.selectable_value(value, *v, *n); });
+    });
+}
+/// Width of the map at the smallest zoom, where all of it shows. `shape` is its height divided by its width.
+fn whole_map_width(room: f32, shape: f32) -> f32 { room.min(686.0 / shape) }
+/// A picture to click, with its name below it.
+fn picture_button(ui: &mut Ui, texture: &TextureHandle, size: Vec2, name: &str, on: bool) -> Response {
+    let text = if name.is_empty() { 0.0 } else { 20.0 };
+    let (rect, r) = ui.allocate_exact_size(size + vec2(0.0, text), Sense::click());
+    ui.painter().image(texture.id(), Rect::from_min_size(rect.min, size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    ui.painter().text(rect.center_bottom() - vec2(0.0, 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(12.0), ui.visuals().text_color());
+    let edge = if on || r.hovered() || r.has_focus() { Stroke::new(if on { 3.0_f32 } else { 2.0 }, accent(ui.visuals())) } else { line(ui.visuals()) };
+    ui.painter().rect_stroke(rect, 3.0, edge, StrokeKind::Inside);
+    r
+}
+/// Part of a finished map as the game shows it: x, y, width, height.
+fn map_texture(ctx: &Context, made: &Made, [x, y, w, h]: [usize; 4]) -> TextureHandle {
+    let table: Vec<Color32> = (0..COLORS as u8 * 4).map(|c| { let [r, g, b] = rgb_of(c); if c < 4 { Color32::TRANSPARENT } else { Color32::from_rgb(r, g, b) } }).collect();
+    let pixels = (y..y + h).flat_map(|row| made.colors[row * made.width + x..][..w].iter().map(|c| table[*c as usize])).collect();
+    ctx.load_texture("map", ColorImage::new([w, h], pixels), TextureOptions { minification: TextureFilter::Linear, ..TextureOptions::NEAREST })
+}
+fn empty_background(ui: &Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
+    ui.painter().rect_stroke(rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Inside);
+}
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    digits.char_indices().flat_map(|(i, c)| (i > 0 && (digits.len() - i).is_multiple_of(3)).then_some(',').into_iter().chain([c])).collect()
+}
+fn amount(p: &Part) -> String {
+    match (p.count / p.stack, p.count % p.stack) { (0, rest) => rest.to_string(), (stacks, 0) => format!("{stacks} × {}", p.stack), (stacks, rest) => format!("{stacks} × {} + {rest}", p.stack) }
+}
+
+/// Real textures from last time: 1024 bytes per icon after its name.
+fn stored_icons() -> Icons {
+    let bytes = data_folder().and_then(|d| std::fs::read(d.join("textures.bin")).ok()).unwrap_or_default();
+    let mut rest = &bytes[..];
+    let mut icons = Icons::new();
+    while let Some((&length, tail)) = rest.split_first() {
+        let Some((entry, tail)) = tail.split_at_checked(length as usize + 1024) else { break };
+        let (name, icon) = entry.split_at(length as usize);
+        icons.insert(String::from_utf8_lossy(name).into_owned(), icon.to_vec());
+        rest = tail;
+    }
+    icons
+}
+fn store_icons(icons: &Icons) {
+    let Some(folder) = data_folder() else { return };
+    let mut bytes = vec![];
+    for (id, icon) in icons { bytes.push(id.len() as u8); bytes.extend(id.as_bytes()); bytes.extend(icon); }
+    let _ = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join("textures.bin"), bytes));
+}
+
+fn main() {
+    let logo = image::load_from_memory(LOGO).unwrap().into_rgba8();
+    let settings = egui_software_backend::SoftwareBackendAppConfiguration::new()
+        .title(Some("Map Art Generator (Rust)".into()))
+        .inner_size(Some(vec2(1500.0, 900.0)))
+        .min_inner_size(Some(vec2(1180.0, 500.0)))
+        .icon(Some(Arc::new(IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() })));
+    if let Err(e) = egui_software_backend::run_app_with_software_backend(settings, App::new) {
+        rfd::MessageDialog::new().set_title("Map Art Generator").set_description(format!("The window could not be opened: {e}")).show();
+    }
+}

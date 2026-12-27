@@ -1,0 +1,224 @@
+//! Clicks through the whole window without a screen.
+use super::*;
+
+struct Robot { ctx: Context, app: App, time: f64 }
+
+/// Every piece of text on screen and where it is.
+fn texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Text(t) => out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()))),
+        Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
+        _ => {}
+    }
+}
+
+impl Robot {
+    fn new() -> Self {
+        let ctx = Context::default();
+        let app = App::new(ctx.clone());
+        let mut robot = Self { ctx, app, time: 0.0 };
+        robot.frame(vec![]);
+        robot
+    }
+    fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+        self.time += 0.05;
+        // Tall enough that nothing has to be scrolled to.
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1700.0, 4200.0))), time: Some(self.time), events, focused: true, ..Default::default() };
+        let app = &mut self.app;
+        let output = self.ctx.run_ui(input, |ui| app.show(ui));
+        let mut all = vec![];
+        output.shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+        all
+    }
+    fn click_at(&mut self, pos: Pos2) {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for e in [Event::PointerMoved(pos), button(true), button(false)] { self.frame(vec![e]); }
+        self.frame(vec![]);
+    }
+    fn click(&mut self, text: &str) {
+        let all = self.frame(vec![]);
+        let at = all.iter().rfind(|(t, _)| t == text).unwrap_or_else(|| panic!("\"{text}\" is not on screen")).1.center();
+        self.click_at(at);
+    }
+    fn ready(&mut self) {
+        for _ in 0..600 {
+            self.frame(vec![]);
+            if self.app.build_at.is_none() && self.app.status != "Working…" { return; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never finished");
+    }
+    fn parts(&self) -> Vec<String> { self.app.made.as_ref().unwrap().parts.whole.iter().map(|p| p.id.clone()).collect() }
+}
+
+#[test]
+fn everything_in_the_window_works() {
+    let folder = std::env::temp_dir().join(format!("map-art-window-test-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    // SAFETY: this is the only test in this program, so nothing else reads the environment now.
+    unsafe { std::env::set_var("APPDATA", &folder) };
+    let file = |name: &str| folder.join(name);
+    image::RgbaImage::from_fn(300, 200, |x, y| image::Rgba([(x * 255 / 300) as u8, (y * 255 / 200) as u8, 120, 255])).save(file("cat.png")).unwrap();
+    std::fs::write(file("notes.txt"), "hello").unwrap();
+    std::fs::write(file("bad.json"), "{}").unwrap();
+    std::fs::write(file("bad.jar"), "not a game file, but long enough").unwrap();
+
+    let icons = |shade: u8| Icons::from([("stone".to_owned(), vec![shade; 1024])]);
+    store_icons(&icons(1)); // something is saved, so no test needs the internet
+    let mut r = Robot::new();
+    let ctx = r.ctx.clone();
+
+    // A slow download never replaces what the user chose meanwhile, and a failed one says so.
+    let arrive = |r: &mut Robot, choice, result| r.app.finish(&ctx, Done::Textures(choice, result));
+    arrive(&mut r, 0, Err("no internet".into()));
+    assert!(r.frame(vec![]).iter().any(|(t, _)| t == "no internet"));
+    arrive(&mut r, 0, Ok((icons(2), String::new())));
+    assert!(stored_icons() == icons(2) && r.app.texture_note.is_empty());
+    r.click("Block textures");
+    for _ in 0..10 { r.frame(vec![]); }
+    r.click("Show drawings until I restart");
+    arrive(&mut r, 0, Ok((icons(3), String::new())));
+    arrive(&mut r, 0, Err("no internet".into()));
+    assert!(stored_icons().is_empty() && r.app.texture_note.is_empty());
+    r.app.choices += 1;
+    arrive(&mut r, 2, Ok((icons(4), "own.jar".into())));
+    arrive(&mut r, 0, Ok((icons(5), String::new())));
+    assert!(stored_icons() == icons(4) && r.app.status.contains("own.jar"));
+
+    // An example in one click, then the comparison.
+    let title = r.frame(vec![]).iter().find(|(t, _)| t == "Or try an example picture:").unwrap().1;
+    r.click_at(title.min + vec2(40.0, 60.0));
+    r.ready();
+    assert!(r.app.picture.as_ref().unwrap().name == "Hot air balloon" && r.app.made.is_some());
+    assert!(!r.frame(vec![]).iter().any(|(t, _)| t == "Or try an example picture:"));
+    r.click("Compare settings");
+    for _ in 0..400 { if r.app.compared.len() == STYLES.len() { break; } r.frame(vec![]); std::thread::sleep(Duration::from_millis(5)); }
+    let before = r.app.made.clone().unwrap();
+    r.click("Ordered 4×4, Oklab");
+    r.ready();
+    assert!(r.app.state.settings.dither == Dither::Bayer4 && r.app.made.as_ref().unwrap().colors != before.colors);
+    r.click("Floyd-Steinberg, Oklab");
+    r.ready();
+    assert!(r.app.made.as_ref().unwrap().colors == before.colors);
+    r.click("Compare settings");
+    for _ in 0..10 { r.frame(vec![]); }
+
+    for (name, words) in [("notes.txt", "could not be opened as a picture"), ("bad.json", "not a project"), ("missing.png", "could not be read")] {
+        r.app.open_path(&ctx, &file(name));
+        assert!(r.app.error.contains(words), "{name}: {}", r.app.error);
+    }
+    r.app.open_path(&ctx, &file("bad.jar"));
+    for _ in 0..200 { if r.app.error.contains("not a Minecraft game file") { break; } r.frame(vec![]); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(r.app.error.contains("not a Minecraft game file"));
+
+    r.app.open_path(&ctx, &file("cat.png"));
+    r.ready();
+    assert!(r.app.status.starts_with("Ready. 128 wide, 1 high, 129 long"), "{}", r.app.status);
+
+    // Lists, presets and the never-use list.
+    r.click("Off (flat)");
+    r.click("On (valley)");
+    r.ready();
+    assert!(r.app.made.as_ref().unwrap().build.as_ref().unwrap().size[1] > 1);
+    r.click("Everything");
+    r.click("Carpet only");
+    r.ready();
+    assert!(r.parts().iter().all(|id| id.ends_with("_carpet") || id == "cobblestone"));
+    r.click("Name for a new preset");
+    r.frame(vec![Event::Text("Mine".into())]);
+    r.click("Save preset");
+    assert_eq!((r.app.preset.as_str(), r.app.state.presets.len()), ("own:Mine", 1));
+    let victim = r.parts().into_iter().find(|id| id.ends_with("_carpet")).unwrap();
+    r.click("Type a block name");
+    r.frame(vec![Event::Text(name_of(&victim))]);
+    r.click(&format!("+ {}", name_of(&victim)));
+    r.ready();
+    assert!(r.app.state.banned == [victim.clone()] && !r.parts().contains(&victim));
+    r.click(&format!("{} ×", name_of(&victim)));
+    r.ready();
+    assert!(r.app.state.banned.is_empty() && r.parts().contains(&victim));
+
+    // The off switch of the first color, just right of its three shades.
+    let first_row = r.frame(vec![]).iter().find(|(t, _)| t == "Search blocks").unwrap().1;
+    r.click_at(pos2(52.0, first_row.max.y + 25.0));
+    assert_eq!(r.app.state.choices[&1], None);
+
+    // Materials.
+    let part = name_of(&victim);
+    r.click(&part);
+    assert_eq!(r.app.state.ticked.len(), 1);
+    r.click("Block");
+    assert!(r.app.sort == (Sort::Name, false));
+
+    // Crop: scroll to zoom, drag to move.
+    let original = r.frame(vec![]).iter().rfind(|(t, _)| t == "Original").unwrap().1.center() + vec2(150.0, 200.0);
+    r.frame(vec![Event::PointerMoved(original)]);
+    for _ in 0..4 { r.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, 3.0), phase: TouchPhase::Move, modifiers: Modifiers::NONE }]); }
+    for _ in 0..10 { r.frame(vec![]); }
+    assert!(r.app.state.settings.zoom > 1.2, "{}", r.app.state.settings.zoom);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let before = r.app.center;
+    r.frame(vec![button(original, true)]);
+    for i in 1..=5 { r.frame(vec![Event::PointerMoved(original + vec2(i as f32 * 12.0, 0.0))]); }
+    r.frame(vec![button(original + vec2(60.0, 0.0), false)]);
+    assert!(r.app.center[0] < before[0] && r.app.center[1] == before[1], "{before:?} {:?}", r.app.center);
+    let before = r.app.center;
+    r.frame(vec![Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!(r.app.center[0] > before[0]);
+    r.ready();
+
+    // The smallest zoom shows the whole map: wide window, narrow window, tall and wide builds.
+    for (room, shape) in [(1036.0, 1.0), (300.0, 1.0), (600.0, 3.0), (1036.0, 0.5)] {
+        let width = whole_map_width(room, shape);
+        assert!(width <= room && width * shape <= 686.5 && (width == room || width * shape > 685.0));
+    }
+
+    // Several maps, one map's list, then too many.
+    r.app.state.settings.columns = 2;
+    r.app.changed(&ctx);
+    r.ready();
+    r.click("Whole build");
+    r.click("Map row 1, column 2");
+    assert!(r.app.scope == Scope::Map(1));
+    let screen = r.frame(vec![]);
+    for words in ["Build guide", "Row 1, column 2", "64 to 191"] { assert!(screen.iter().any(|(t, _)| t == words), "{words}"); }
+
+    // Saving, and a folder that cannot be written to.
+    let made = r.app.made.clone().unwrap();
+    for (path, words) in [(file("out.litematic"), "Saved out.litematic."), (file("no/such/folder.nbt"), "could not be saved")] {
+        r.app.tasks.send(Task::Save { made: made.clone(), name: "cat".into(), format: Format::Litematic, split: false, first_map: 0, path }).unwrap();
+        for _ in 0..200 { r.frame(vec![]); if r.app.status.contains(words) || r.app.error.contains(words) { break; } std::thread::sleep(Duration::from_millis(5)); }
+        assert!(r.app.status.contains(words) || r.app.error.contains(words), "{words}");
+    }
+    assert_eq!(std::fs::read(file("out.litematic")).unwrap()[..2], [0x1f, 0x8b]);
+
+    // A project comes back the same, even when its support block is on the never-use list now.
+    r.app.state.settings.support = "stone".into();
+    r.app.changed(&ctx);
+    r.ready();
+    let (state, center, colors) = (r.app.state.clone(), r.app.center, r.app.made.as_ref().unwrap().colors.clone());
+    let picture = r.app.picture.clone().unwrap();
+    std::fs::write(file("cat.mapart.json"), state.to_project("cat.png", &picture.file, center)).unwrap();
+    r.app.state.banned = vec!["stone".into()];
+    r.app.state.settings.columns = 1;
+    r.app.blocks_changed(&ctx);
+    r.ready();
+    assert_ne!(r.app.state.settings.support, "stone");
+    r.app.open_path(&ctx, &file("cat.mapart.json"));
+    r.ready();
+    assert_eq!(r.app.center, center);
+    assert_eq!(r.app.state, state);
+    assert!(r.app.made.as_ref().unwrap().colors == colors);
+
+    (r.app.state.settings.columns, r.app.state.settings.rows) = (100, 100);
+    r.app.changed(&ctx);
+    std::thread::sleep(Duration::from_millis(200));
+    r.frame(vec![]);
+    assert!(r.app.error.contains("10000 maps") && r.app.made.is_none());
+
+    // Remembered after closing.
+    let last = r.app.state.clone();
+    drop(r);
+    assert_eq!(Robot::new().app.state, last);
+    std::fs::remove_dir_all(&folder).unwrap();
+}

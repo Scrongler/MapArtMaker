@@ -1,0 +1,811 @@
+import './style.css';
+import MapWorker from './worker.ts?worker&inline';
+import { MAP, topBlocks, type BuildOptions, type Part } from './build.ts';
+import { blocksOf, COLORS, nameOf, PRESETS, resolveChoices, resolveSupport, rgbOf, versionName, VERSIONS, WATER, type Choices, type Version } from './data.ts';
+import { guide } from './guide.ts';
+import { applied, DOWNLOAD_MB, downloadTextures, icon, remembered, useDrawings, useTextures } from './icons.ts';
+import type { Format, Job, Reply, Request, Result, Style } from './worker.ts';
+
+// The build would put a linked icon in a second file; the logo is already inside the page.
+document.querySelector<HTMLLinkElement>('link[rel=icon]')!.href = document.querySelector<HTMLImageElement>('header img')!.src;
+
+const MAX_MAPS = 256; // more than this can run a browser tab out of memory
+const BIG_BUILD = 16;
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const form = $<HTMLFormElement>('settings');
+const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
+const presetSelect = $<HTMLSelectElement>('preset');
+const scope = $<HTMLSelectElement>('scope');
+const status = $('status'), errorBox = $('error'), hover = $('hover');
+const original = $<HTMLCanvasElement>('original'), preview = $<HTMLCanvasElement>('preview');
+const view = $('view'), sheet = $('sheet');
+const theme = $<HTMLSelectElement>('theme');
+const saveButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-format]')];
+
+interface Preset { choices: Choices; banned: string[]; support: string }
+interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; place: string[]; presets: Record<string, Preset>; theme: string }
+interface Project extends Omit<Saved, 'presets' | 'theme'> { app: string; center: { x: number; y: number }; picture: { name: string; data: string } }
+
+let choices: Choices = {};
+let banned: string[] = [];
+let presets: Record<string, Preset> = {};
+let ticked = new Set<string>();
+let sort: { by: 'name' | 'count' | 'stacks'; down: boolean } = { by: 'count', down: true };
+let picture: { bitmap: ImageBitmap; name: string; file: File } | undefined;
+let center = { x: 0.5, y: 0.5 };
+let shown: { result: Result; tops?: ReturnType<typeof topBlocks> } | undefined;
+let previewZoom = 1;
+let lastBuild = 0, nextId = 1, timer = 0;
+
+// ---- Worker ----
+
+const worker = new MapWorker();
+const send = (r: Request) => worker.postMessage(r);
+worker.onerror = (e) => showError(`The image worker stopped: ${e.message}`);
+worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
+  if (r.type === 'compared') return; // only the comparison's own worker sends these
+  if (r.type === 'file') return save(new Blob([r.bytes]), r.name);
+  if (r.type === 'error') {
+    if (r.id >= lastBuild) showError(r.message);
+    if (r.id === lastBuild) clearResult();
+    return;
+  }
+  if (r.id !== lastBuild) return; // older settings finished late
+  shown = { result: r, tops: r.build && topBlocks(r.build) };
+  drawColors(preview, r);
+  sheet.style.setProperty('--shape', String(r.width / r.height));
+  listScopes();
+  showGuide();
+  saveButtons.forEach((b) => (b.disabled = !r.build && (b.dataset.format === 'litematic' || b.dataset.format === 'nbt')));
+  status.textContent = r.build
+    ? `Ready. ${r.build.size[0]} wide, ${r.build.size[1]} high, ${r.build.size[2]} long, with the extra north row.`
+    : 'Ready. These colors can only be saved as a map file.';
+};
+
+function showError(message: string) {
+  errorBox.textContent = message;
+  errorBox.hidden = false;
+  status.textContent = '';
+}
+
+function clearResult() {
+  shown = undefined;
+  preview.getContext('2d')!.clearRect(0, 0, preview.width, preview.height);
+  listScopes();
+  showGuide();
+}
+
+// ---- Picture ----
+
+async function load(file: File | undefined): Promise<void> {
+  if (!file) return;
+  if (/\.json$/i.test(file.name)) return openProject(file);
+  if (/\.jar$/i.test(file.name)) return loadTextures(file);
+  errorBox.hidden = true;
+  try {
+    const bitmap = await createImageBitmap(file); // GIF: first frame
+    picture?.bitmap.close();
+    const name = file.name.replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'map-art';
+    picture = { bitmap, name, file };
+    $<HTMLButtonElement>('project-save').disabled = false;
+    $('examples').hidden = true;
+    compareBox.hidden = false;
+    center = { x: 0.5, y: 0.5 };
+    field('zoom').value = '1';
+    changed();
+  } catch {
+    showError(`"${file.name}" could not be opened as a picture. Use a PNG, JPG, WEBP or GIF file.`);
+  }
+}
+
+/** The part of the picture that Crop keeps, for the shape of the canvas. */
+function cropArea({ width, height }: ImageBitmap, shape: number) {
+  const zoom = Number(field('zoom').value);
+  const w = Math.min(width, height * shape) / zoom, h = w / shape;
+  const clamp = (v: number, half: number) => Math.max(half, Math.min(1 - half, v));
+  center = { x: clamp(center.x, w / width / 2), y: clamp(center.y, h / height / 2) };
+  return { x: center.x * width - w / 2, y: center.y * height - h / 2, w, h };
+}
+
+function drawPicture(canvas: HTMLCanvasElement, bitmap: ImageBitmap) {
+  const { width, height } = canvas;
+  const g = canvas.getContext('2d')!;
+  const fit = field('fit').value;
+  let [x, y, w, h] = [0, 0, width, height];
+  if (fit === 'pad') {
+    const scale = Math.min(width / bitmap.width, height / bitmap.height);
+    [w, h] = [Math.max(1, Math.round(bitmap.width * scale)), Math.max(1, Math.round(bitmap.height * scale))];
+    [x, y] = [Math.floor((width - w) / 2), Math.floor((height - h) / 2)];
+    g.fillStyle = field('padColor').value;
+    g.fillRect(0, 0, width, height);
+  }
+  g.clearRect(x, y, w, h);
+  if (field('fill').value === 'color') {
+    g.fillStyle = field('fillColor').value;
+    g.fillRect(x, y, w, h);
+  }
+  g.imageSmoothingQuality = 'high';
+  const from = fit === 'crop' ? cropArea(bitmap, width / height) : { x: 0, y: 0, w: bitmap.width, h: bitmap.height };
+  g.drawImage(bitmap, from.x, from.y, from.w, from.h, x, y, w, h);
+  return g;
+}
+
+// ---- Settings ----
+
+const number = (name: string) => {
+  const el = field(name);
+  const v = el.valueAsNumber;
+  return Number.isFinite(v) ? Math.round(Math.max(Number(el.min), Math.min(Number(el.max), v))) : Number(el.defaultValue);
+};
+const version = () => field('version').value as Version;
+
+/** Call after any change: updates what is visible now and rebuilds once things settle. */
+function changed() {
+  for (const el of form.querySelectorAll<HTMLElement>('[data-when]')) {
+    const [name, values] = el.dataset.when!.split('=');
+    el.hidden = !values.split(',').includes(field(name).value);
+  }
+  const columns = number('columns'), rows = number('rows'), maps = columns * rows;
+  $('crop-hint').textContent = field('fit').value === 'crop' ? 'drag to move, scroll to zoom' : '';
+  for (const [id, on, across, down] of [
+    ['map-lines', field('mapGrid').checked, columns, rows],
+    ['chunk-lines', field('chunkGrid').checked, columns * 8, rows * 8],
+  ] as const) {
+    $(id).hidden = !on;
+    $(id).style.backgroundSize = `${100 / across}% ${100 / down}%`;
+  }
+  const warning = $('size-warning');
+  warning.hidden = maps <= BIG_BUILD;
+  warning.textContent = `${maps} maps is a very large build: at least ${(maps * MAP * MAP).toLocaleString('en')} blocks. It can also take a while to preview.`;
+  styleButtons.forEach((b, i) => (b.ariaPressed = String(field('dither').value === STYLES[i].dither && field('match').value === STYLES[i].match)));
+
+  remember();
+  if (!picture) return;
+  const long = Math.max(columns, rows);
+  original.width = Math.max(1, Math.round((512 * columns) / long));
+  original.height = Math.max(1, Math.round((512 * rows) / long));
+  drawPicture(original, picture.bitmap);
+  errorBox.hidden = true;
+  status.textContent = 'Working…';
+  saveButtons.forEach((b) => (b.disabled = true));
+  clearTimeout(timer);
+  lastBuild = nextId++; // anything still running is out of date
+  timer = window.setTimeout(rebuild, 150);
+}
+
+function rebuild() {
+  compare();
+  const columns = number('columns'), rows = number('rows');
+  if (columns * rows > MAX_MAPS) {
+    clearResult();
+    return showError(`${columns} × ${rows} is ${columns * rows} maps. This app can make up to ${MAX_MAPS} at once, so split the picture into parts.`);
+  }
+  send({ type: 'build', id: lastBuild, job: makeJob(columns * MAP, rows * MAP) });
+}
+
+/** The picture at the given size, with all current settings. */
+function makeJob(across: number, down: number): Job {
+  const canvas = document.createElement('canvas');
+  canvas.width = across;
+  canvas.height = down;
+  const { data, width, height } = drawPicture(canvas, picture!.bitmap).getImageData(0, 0, canvas.width, canvas.height);
+  const options: BuildOptions = {
+    stair: field('stair').value as BuildOptions['stair'],
+    match: field('match').value as BuildOptions['match'],
+    under: field('under').value as BuildOptions['under'],
+    dither: field('dither').value,
+    strength: number('strength') / 100,
+    maxHeight: number('maxHeight'),
+  };
+  return {
+    image: { data, width, height }, version: version(), choices, banned, support: field('support').value, options,
+    brightness: number('brightness'), contrast: number('contrast'), saturation: number('saturation'),
+  };
+}
+
+const placeInputs = [...$('place').querySelectorAll('input')];
+function settings() {
+  const values: Saved['form'] = {};
+  for (const el of form.querySelectorAll<HTMLInputElement>('[name]')) values[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+  return { form: values, choices, banned, ticked: [...ticked], place: placeInputs.map((el) => el.value) };
+}
+
+const STORE = 'map-art-generator';
+function remember() {
+  try {
+    localStorage.setItem(STORE, JSON.stringify({ ...settings(), presets, theme: theme.value } satisfies Saved));
+  } catch { /* private windows may not allow saving; the app still works */ }
+}
+
+function restore() {
+  let saved: Partial<Saved> = {};
+  try {
+    saved = JSON.parse(localStorage.getItem(STORE) ?? '{}') ?? {};
+  } catch { /* unreadable: start fresh */ }
+  for (const [name, p] of Object.entries(saved.presets ?? {})) {
+    const clean = readPreset(p);
+    if (clean) presets[name] = clean;
+  }
+  theme.value = saved.theme ?? 'light dark';
+  if (!theme.value) theme.value = 'light dark';
+  document.documentElement.style.colorScheme = theme.value;
+  applySettings(saved);
+}
+
+/** Puts stored settings back, ignoring anything this version does not know. */
+function applySettings(saved: Partial<Saved>) {
+  if (saved.form?.version && VERSIONS.includes(saved.form.version as Version)) field('version').value = saved.form.version as string;
+  banned = []; // the old never-use list must not reject the support block being restored
+  fillSupport();
+  for (const [name, value] of Object.entries(saved.form ?? {})) {
+    const el = field(name);
+    if (!el || name === 'version') continue;
+    if (typeof value === 'boolean') el.checked = value;
+    else {
+      el.value = value;
+      if (el.tagName === 'SELECT' && !el.value) (el as unknown as HTMLSelectElement).selectedIndex = 0;
+    }
+  }
+  if (Array.isArray(saved.ticked)) ticked = new Set(saved.ticked.filter((id) => typeof id === 'string'));
+  if (Array.isArray(saved.place)) placeInputs.forEach((el, i) => (el.value = String(saved.place![i] ?? el.defaultValue)));
+  const now = readPreset({ choices: saved.choices ?? {}, banned: saved.banned ?? [], support: field('support').value });
+  if (now) ({ choices, banned } = now);
+}
+
+// ---- Compare settings ----
+
+const STYLES: Style[] = [
+  { dither: 'floyd', match: 'oklab' }, { dither: 'atkinson', match: 'oklab' }, { dither: 'bayer4', match: 'oklab' },
+  { dither: 'none', match: 'oklab' }, { dither: 'floyd', match: 'cielab' }, { dither: 'floyd', match: 'rgb' },
+];
+const compareBox = $<HTMLDetailsElement>('compare');
+const styleButtons = STYLES.map((style) => {
+  const button = document.createElement('button');
+  button.type = 'button';
+  const label = (['dither', 'match'] as const).map((name) => form.querySelector(`[name=${name}] [value=${style[name]}]`)!.textContent).join(', ');
+  button.append(document.createElement('canvas'), label);
+  button.onclick = () => {
+    field('dither').value = style.dither;
+    field('match').value = style.match;
+    changed();
+  };
+  return button;
+});
+$('styles').append(...styleButtons);
+compareBox.ontoggle = compare;
+
+let comparer: Worker | undefined, lastCompare = 0;
+/** Draws the picture in every style, never bigger than one map, so it stays quick for any map size. */
+function compare() {
+  if (!compareBox.open || !picture) return;
+  if (!comparer) {
+    comparer = new MapWorker(); // its own, so it never waits for a big build
+    comparer.onmessage = ({ data: r }: MessageEvent<Reply>) => {
+      if (r.id !== lastCompare) return;
+      if (r.type === 'compared') drawColors(styleButtons[r.index].querySelector('canvas')!, r);
+      else for (const b of styleButtons) b.querySelector('canvas')!.width = MAP; // clears it; the build shows the reason
+    };
+  }
+  const columns = number('columns'), rows = number('rows'), scale = MAP / Math.max(columns, rows);
+  $('compare-note').hidden = columns * rows === 1;
+  comparer.postMessage({
+    type: 'compare', id: ++lastCompare, styles: STYLES,
+    job: makeJob(Math.max(1, Math.round(columns * scale)), Math.max(1, Math.round(rows * scale))),
+  } satisfies Request);
+}
+
+// ---- Block selection ----
+
+function fillSupport() {
+  const select = field('support') as unknown as HTMLSelectElement;
+  const before = select.value || 'cobblestone';
+  const usable = blocksOf(version()).filter((b) => b.kind === 0 && !banned.includes(b.id));
+  select.replaceChildren(...usable.map((b) => new Option(nameOf(b.id), b.id)));
+  select.value = resolveSupport(version(), before, banned).id;
+}
+
+function showPalette() {
+  const v = version();
+  const chosen = resolveChoices(v, choices, banned);
+  const byColor: Record<number, ReturnType<typeof blocksOf>> = {};
+  for (const b of blocksOf(v)) (byColor[b.color] ??= []).push(b);
+  const rows = [];
+  for (let c = 1; c < COLORS; c++) {
+    const row = document.createElement('div');
+    row.className = 'color';
+    row.role = 'radiogroup';
+    row.ariaLabel = `Map color ${c}`;
+    const shades = document.createElement('span');
+    shades.className = 'shades';
+    shades.style.background = `linear-gradient(rgb(${rgbOf(c * 4)}) 33%, rgb(${rgbOf(c * 4 + 1)}) 33% 66%, rgb(${rgbOf(c * 4 + 2)}) 66%)`;
+    row.append(shades);
+    if (c === WATER) {
+      row.append('Water is left out: it flows away.');
+      row.classList.add('note');
+    } else {
+      row.append(option(c, '', 'Off: do not use this color', !chosen[c], false));
+      for (const b of byColor[c] ?? []) row.append(option(c, b.id, nameOf(b.id), chosen[c] === b, banned.includes(b.id)));
+    }
+    rows.push(row);
+  }
+  $('palette').replaceChildren(...rows);
+  $('block-names').replaceChildren(...blocksOf(v).filter((b) => !banned.includes(b.id)).map((b) => new Option(nameOf(b.id))));
+  $('banned').replaceChildren(
+    ...banned.map((id) => {
+      const item = document.createElement('li'), button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = `${nameOf(id)} ×`;
+      button.ariaLabel = `Allow ${nameOf(id)} again`;
+      button.onclick = () => { banned = banned.filter((b) => b !== id); blocksChanged(); };
+      item.append(button);
+      return item;
+    }),
+  );
+  search();
+}
+
+function option(color: number, id: string, name: string, checked: boolean, off: boolean) {
+  const label = document.createElement('label'), input = document.createElement('input');
+  Object.assign(input, { type: 'radio', name: `color${color}`, value: id, checked, disabled: off, ariaLabel: name });
+  label.title = off ? `${name} (never used)` : name;
+  label.dataset.name = name.toLowerCase();
+  label.className = off ? 'banned' : id ? '' : 'none';
+  if (id) label.style.backgroundImage = `url(${icon(id, color)})`;
+  label.append(input);
+  return label;
+}
+
+function search() {
+  const words = $<HTMLInputElement>('search').value.trim().toLowerCase();
+  for (const row of $('palette').children as HTMLCollectionOf<HTMLElement>) {
+    let any = !words;
+    for (const label of row.querySelectorAll('label')) {
+      label.hidden = !!words && !!label.style.backgroundImage && !label.dataset.name!.includes(words);
+      any ||= !label.hidden && !!label.style.backgroundImage;
+    }
+    row.hidden = !any;
+  }
+}
+
+function blocksChanged() {
+  fillSupport();
+  showPalette();
+  changed();
+}
+
+/** Checks a preset from a file or from storage before anything uses it. */
+function readPreset(p: unknown): Preset | undefined {
+  const { choices, banned, support } = (p ?? {}) as Partial<Preset>;
+  if (!choices || typeof choices !== 'object' || !Array.isArray(banned) || typeof support !== 'string') return;
+  const known = new Set(VERSIONS.flatMap((v) => blocksOf(v).map((b) => b.id)));
+  return {
+    choices: Object.fromEntries(Object.entries(choices).filter(([c, id]) => Number(c) > 0 && Number(c) < COLORS && (id === null || known.has(id)))),
+    banned: banned.filter((id) => known.has(id)),
+    support,
+  };
+}
+
+function listPresets(selected = '') {
+  const own = document.createElement('optgroup');
+  own.label = 'Saved by you';
+  own.append(...Object.keys(presets).map((n) => new Option(n, `own:${n}`)));
+  presetSelect.replaceChildren(new Option('Custom', ''), ...Object.keys(PRESETS).map((n) => new Option(n)), ...(own.children.length ? [own] : []));
+  presetSelect.value = selected;
+  $<HTMLButtonElement>('preset-delete').disabled = !selected.startsWith('own:');
+}
+
+presetSelect.onchange = () => {
+  const name = presetSelect.value;
+  if (name.startsWith('own:')) {
+    const p = presets[name.slice(4)];
+    choices = { ...p.choices };
+    banned = [...p.banned];
+    fillSupport();
+    field('support').value = resolveSupport(version(), p.support, banned).id;
+  } else if (name) {
+    choices = PRESETS[name].choices(version());
+    field('support').value = resolveSupport(version(), PRESETS[name].support ?? 'cobblestone', banned).id;
+  }
+  listPresets(name);
+  blocksChanged();
+};
+const currentPreset = (): Preset => ({ choices: { ...choices }, banned: [...banned], support: field('support').value });
+$<HTMLFormElement>('preset-form').onsubmit = (e) => {
+  e.preventDefault();
+  const input = $<HTMLInputElement>('preset-name'), name = input.value.trim();
+  if (!name) return;
+  presets[name] = currentPreset();
+  input.value = '';
+  listPresets(`own:${name}`);
+  remember();
+};
+$('preset-delete').onclick = () => {
+  delete presets[presetSelect.value.slice(4)];
+  listPresets();
+  remember();
+};
+$('preset-export').onclick = () => {
+  const name = presetSelect.value.replace(/^own:/, '') || 'blocks';
+  save(new Blob([JSON.stringify({ name, ...currentPreset() }, null, 2)]), `${name.replace(/[^\p{L}\p{N} _-]/gu, '')}.json`);
+};
+$<HTMLInputElement>('preset-import').onchange = async (e) => {
+  const input = e.target as HTMLInputElement, file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  let data: { name?: unknown } | undefined;
+  try {
+    data = JSON.parse(await file.text());
+  } catch { /* handled below */ }
+  const preset = readPreset(data);
+  if (!preset) return showError(`"${file.name}" is not a preset saved by this app.`);
+  const name = String(data!.name || file.name.replace(/\.json$/, '')).slice(0, 40);
+  presets[name] = preset;
+  listPresets(`own:${name}`);
+  presetSelect.dispatchEvent(new Event('change'));
+};
+
+$('palette').onchange = (e) => {
+  const { name, value } = e.target as HTMLInputElement;
+  choices[Number(name.slice(5))] = value || null;
+  listPresets();
+  changed();
+};
+for (const event of ['pointerover', 'focusin']) $('palette').addEventListener(event, (e) => {
+  const label = (e.target as HTMLElement).closest('label');
+  if (label) $('block-name').textContent = label.title;
+});
+$('search').oninput = search;
+$<HTMLFormElement>('ban-form').onsubmit = (e) => {
+  e.preventDefault();
+  const input = $<HTMLInputElement>('ban'), wanted = input.value.trim().toLowerCase();
+  const block = blocksOf(version()).find((b) => nameOf(b.id).toLowerCase() === wanted || b.id === wanted);
+  if (!block) return showError(`There is no block called "${input.value}" in the list for ${version()}.`);
+  input.value = '';
+  if (!banned.includes(block.id)) banned.push(block.id);
+  listPresets();
+  blocksChanged();
+};
+
+/** Every block of every version once, newest version last so that it wins. */
+const everyBlock = () => [...new Map(VERSIONS.toReversed().flatMap((v) => blocksOf(v).map((b) => [b.id, b]))).values()];
+
+async function loadTextures(file: File) {
+  errorBox.hidden = true;
+  status.textContent = 'Reading textures…';
+  try {
+    const count = await useTextures(file, everyBlock());
+    status.textContent = count ? `Using ${count} real textures from ${file.name}.` : ''; // 0: a newer choice is showing already
+    $('block-name').textContent = ''; // may still say that only drawings are shown
+  } catch {
+    showError(`"${file.name}" is not a Minecraft game file with block textures. Pick the .jar from a version folder.`);
+  }
+  showPalette();
+  listParts();
+}
+$('textures-size').textContent = DOWNLOAD_MB.toFixed(1);
+if (!remembered) downloadTextures(everyBlock()).then((count) => {
+  if (!count) return;
+  showPalette();
+  listParts();
+}).catch(() => {
+  if (!applied) $('block-name').textContent = 'The real block textures could not be loaded, so you see drawings. Reload the page with internet to try again.';
+});
+$<HTMLInputElement>('textures').onchange = (e) => {
+  const input = e.target as HTMLInputElement, file = input.files?.[0];
+  input.value = '';
+  if (file) loadTextures(file);
+};
+$('drawings').onclick = () => {
+  useDrawings();
+  showPalette();
+  listParts();
+};
+
+// ---- Preview and materials ----
+
+function drawColors(canvas: HTMLCanvasElement, { width, height, colors }: Pick<Result, 'width' | 'height' | 'colors'>) {
+  canvas.width = width;
+  canvas.height = height;
+  const image = new ImageData(width, height);
+  const pixels = new Uint32Array(image.data.buffer);
+  const table = Array.from({ length: COLORS * 4 }, (_, c) => {
+    const [r, g, b] = rgbOf(c);
+    return c < 4 ? 0 : ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0;
+  });
+  colors.forEach((c, i) => (pixels[i] = table[c]));
+  canvas.getContext('2d')!.putImageData(image, 0, 0);
+}
+
+function setPreviewZoom(zoom: number) {
+  previewZoom = Math.max(1, Math.min(16, zoom));
+  const [x, y] = [(view.scrollLeft + view.clientWidth / 2) / sheet.clientWidth, (view.scrollTop + view.clientHeight / 2) / sheet.clientHeight];
+  sheet.style.setProperty('--zoom', String(previewZoom));
+  view.scrollLeft = x * sheet.clientWidth - view.clientWidth / 2;
+  view.scrollTop = y * sheet.clientHeight - view.clientHeight / 2;
+}
+$('zoom-in').onclick = () => setPreviewZoom(previewZoom * 1.5);
+$('zoom-out').onclick = () => setPreviewZoom(previewZoom / 1.5);
+
+function listScopes() {
+  const maps = shown?.result.parts.maps ?? [], before = scope.value;
+  const columns = (shown?.result.width ?? MAP) / MAP;
+  scope.replaceChildren(new Option('Whole build', 'whole'));
+  if (maps.length > 1) {
+    scope.append(new Option('Most needed for any one map', 'most'));
+    scope.append(...maps.map((_, i) => new Option(`Map row ${Math.floor(i / columns) + 1}, column ${(i % columns) + 1}`, String(i))));
+  }
+  scope.value = before;
+  if (!scope.value) scope.value = 'whole';
+  listParts();
+}
+scope.onchange = listParts;
+$('parts-search').oninput = listParts;
+
+function amount(count: number, stack: number): string {
+  const stacks = Math.floor(count / stack), rest = count % stack;
+  return [stacks && `${stacks} × ${stack}`, rest].filter(Boolean).join(' + ');
+}
+
+function listParts() {
+  const lists = shown?.result.parts ?? { whole: [], maps: [] };
+  let parts: Part[];
+  if (scope.value === 'whole') parts = lists.whole;
+  else if (scope.value === 'most') {
+    const most = new Map<string, Part>();
+    for (const p of lists.maps.flat()) if (p.count > (most.get(p.id)?.count ?? 0)) most.set(p.id, p);
+    parts = [...most.values()].sort((a, b) => b.count - a.count);
+  } else parts = lists.maps[Number(scope.value)];
+
+  const words = $<HTMLInputElement>('parts-search').value.trim().toLowerCase();
+  const order = (a: Part, b: Part) =>
+    sort.by === 'name' ? nameOf(a.id).localeCompare(nameOf(b.id)) : sort.by === 'count' ? a.count - b.count : a.count / a.stack - b.count / b.stack;
+  parts = parts.toSorted((a, b) => (sort.down ? order(b, a) : order(a, b)));
+  listed = parts;
+  for (const id of ['parts-copy', 'parts-txt', 'parts-csv', 'parts-untick']) $<HTMLButtonElement>(id).disabled = !parts.length;
+
+  $('parts').replaceChildren(
+    ...parts.filter((p) => nameOf(p.id).toLowerCase().includes(words)).map(({ id, color, count, stack }) => {
+      const row = document.createElement('tr'), name = document.createElement('th'), image = document.createElement('img');
+      const label = document.createElement('label'), tick = document.createElement('input'), text = document.createElement('span');
+      Object.assign(image, { src: icon(id, color), alt: '', width: 20, height: 20 });
+      Object.assign(tick, { type: 'checkbox', checked: ticked.has(id), title: 'Collected' });
+      tick.onchange = () => {
+        ticked[tick.checked ? 'add' : 'delete'](id);
+        row.classList.toggle('collected', tick.checked);
+        remember();
+      };
+      row.classList.toggle('collected', tick.checked);
+      text.className = 'name';
+      text.textContent = nameOf(id);
+      label.append(tick, image, text);
+      name.scope = 'row';
+      name.append(label);
+      row.append(name);
+      for (const text of [count.toLocaleString('en'), amount(count, stack), (count / stack / 27).toFixed(2)]) row.insertCell().textContent = text;
+      return row;
+    }),
+  );
+  const total = parts.reduce((sum, p) => sum + p.count, 0);
+  const extra = scope.value === 'whole' ? 'with the north row and support blocks' : 'with its own north row; next to a map above, that row is already built';
+  $('total').textContent = !parts.length ? 'Nothing to build yet.' : scope.value === 'most' ? 'The most of each block that any single map needs.' : `${total.toLocaleString('en')} blocks of ${parts.length} kinds, ${extra}`;
+}
+
+let listed: Part[] = [];
+$('parts-head').onclick = (e) => {
+  const button = (e.target as HTMLElement).closest('button');
+  if (!button) return;
+  const by = button.dataset.sort as typeof sort.by;
+  sort = { by, down: sort.by === by ? !sort.down : by !== 'name' };
+  for (const th of $('parts-head').children) th.removeAttribute('aria-sort');
+  button.parentElement!.ariaSort = sort.down ? 'descending' : 'ascending';
+  listParts();
+};
+const partsText = () =>
+  listed.map((p) => `[${ticked.has(p.id) ? 'x' : ' '}] ${nameOf(p.id)}: ${p.count} (${amount(p.count, p.stack)})`).join('\r\n') + '\r\n';
+$('parts-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(partsText());
+    status.textContent = 'Copied the materials list.';
+  } catch {
+    showError('The browser did not allow copying. Use the TXT button instead.');
+  }
+};
+$('parts-txt').onclick = () => save(new Blob([partsText()]), `${picture!.name}_materials.txt`);
+$('parts-csv').onclick = () => {
+  const lines = listed.map((p) => [nameOf(p.id), `minecraft:${p.id}`, p.count, p.stack, (p.count / p.stack).toFixed(2), (p.count / p.stack / 27).toFixed(2), ticked.has(p.id) ? 'yes' : 'no'].join(','));
+  save(new Blob([['Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected', ...lines, ''].join('\r\n')]), `${picture!.name}_materials.csv`);
+};
+$('parts-untick').onclick = () => {
+  ticked.clear();
+  listParts();
+  remember();
+};
+
+// ---- Build guide ----
+
+function showGuide() {
+  const build = shown?.result.build;
+  $('guide').hidden = !build;
+  if (!build) return;
+  const [width, height, length] = build.size, columns = width / MAP, rows = (length - 1) / MAP;
+  const [x, z, y] = placeInputs.map((el) => (Number.isFinite(el.valueAsNumber) ? Math.floor(el.valueAsNumber) : Number(el.defaultValue)));
+  const { origin, spots, fits, highest } = guide(x, z, y, columns, rows, height);
+  const at = (p: number[]) => p.join(', ');
+  $('guide-size').textContent = `Size: ${width} blocks west to east, ${length} north to south, ${height} high.`;
+  const warning = $('guide-warning');
+  warning.hidden = fits;
+  warning.textContent = `At this height the build does not fit in the world. The lowest block must be between Y = -64 and Y = ${highest}.`;
+  $('guide-steps').replaceChildren(
+    ...[
+      `Load the .litematic in Litematica and set the placement origin to ${at(origin)}. That is the lowest north-west corner. Do not rotate or mirror it.`,
+      'The row along the north edge is only there for shading. It lies just outside the map, but build it too.',
+      'Leave nothing above the build: the map shows the highest block in every spot.',
+      'When it is done, stand in the middle of each map with an empty map in your hand and use it. Walk around until every part is filled in. Do not zoom the map out.',
+      'Lock each map with a glass pane in a cartography table, so later changes do not alter it.',
+      ...(spots.length > 1 ? ['Using one file per map? Place each file at the spot in the table, all at the same height. Each one overlaps the last row of the map above with identical blocks, so nothing gets damaged.'] : []),
+    ].map((text) => {
+      const li = document.createElement('li');
+      li.textContent = text;
+      return li;
+    }),
+  );
+  $('guide-maps').replaceChildren(
+    ...spots.map((s) => {
+      const row = document.createElement('tr'), name = document.createElement('th');
+      name.scope = 'row';
+      name.textContent = `Row ${s.row + 1}, column ${s.column + 1}`;
+      row.append(name);
+      for (const text of [`${s.x[0]} to ${s.x[1]}`, `${s.z[0]} to ${s.z[1]}`, at(s.file), `X ${s.middle[0]}, Z ${s.middle[1]}`]) row.insertCell().textContent = text;
+      return row;
+    }),
+  );
+}
+$('place').oninput = () => {
+  showGuide();
+  remember();
+};
+$('place').onsubmit = (e) => e.preventDefault();
+
+// ---- Projects ----
+
+$('project-save').onclick = () => {
+  const { file, name } = picture!;
+  const reader = new FileReader();
+  reader.onerror = () => showError('The picture could not be read again. Choose it once more, then save the project.');
+  reader.onload = () => {
+    const project: Project = { app: STORE, ...settings(), center, picture: { name: file.name || name, data: reader.result as string } };
+    save(new Blob([JSON.stringify(project)]), `${name}.mapart.json`);
+  };
+  reader.readAsDataURL(file);
+};
+
+async function openProject(file: File) {
+  try {
+    const project: Project = JSON.parse(await file.text());
+    if (project.app !== STORE || !project.picture.data.startsWith('data:')) throw new Error();
+    const blob = await (await fetch(project.picture.data)).blob();
+    const before = picture;
+    await load(new File([blob], String(project.picture.name).replace(/\.json$/i, ''), { type: blob.type }));
+    if (picture === before) return; // the picture inside is damaged; load() has said so
+    applySettings(project);
+    const { x, y } = project.center;
+    if (Number.isFinite(x) && Number.isFinite(y)) center = { x, y };
+    listPresets();
+    blocksChanged();
+  } catch {
+    showError(`"${file.name}" is not a project saved by this app.`);
+  }
+}
+$<HTMLInputElement>('project-open').onchange = (e) => {
+  const input = e.target as HTMLInputElement, file = input.files?.[0];
+  input.value = '';
+  if (file) openProject(file);
+};
+theme.onchange = () => {
+  document.documentElement.style.colorScheme = theme.value;
+  remember();
+};
+
+function save(blob: Blob, name: string) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+  status.textContent = `Saved ${name}.`;
+}
+saveButtons.forEach((b) => {
+  b.onclick = () => {
+    if (!picture) return;
+    const format = b.dataset.format!, { name } = picture;
+    if (format === 'png') return preview.toBlob((blob) => (blob ? save(blob, `${name}_map.png`) : showError('The preview could not be saved.')));
+    errorBox.hidden = true;
+    status.textContent = 'Saving…';
+    send({ type: 'export', id: nextId++, format: format as Format, split: field('split').checked, firstMap: number('firstMap'), name });
+  };
+});
+
+// ---- Input ----
+
+form.onsubmit = (e) => e.preventDefault();
+form.oninput = (e) => {
+  const { name } = e.target as HTMLInputElement;
+  if (name === 'version') blocksChanged();
+  else if (name === 'split' || name === 'firstMap') remember();
+  else changed();
+};
+$('reset-adjust').onclick = () => {
+  for (const name of ['brightness', 'contrast', 'saturation']) field(name).value = '0';
+  changed();
+};
+
+const fileInput = $<HTMLInputElement>('file');
+fileInput.onchange = () => {
+  load(fileInput.files?.[0]);
+  fileInput.value = ''; // so the same file can be picked again
+};
+for (const button of $('examples').querySelectorAll('button')) button.onclick = async () => {
+  const { src, alt } = button.querySelector('img')!;
+  await load(new File([await (await fetch(src)).blob()], `${alt}.jpg`, { type: 'image/jpeg' }));
+  view.focus({ preventScroll: true }); // the examples are gone now
+};
+addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dropping'); });
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dropping'); });
+addEventListener('drop', (e) => {
+  e.preventDefault();
+  document.body.classList.remove('dropping');
+  load(e.dataTransfer?.files[0]);
+});
+addEventListener('paste', (e) => load(e.clipboardData?.files[0]));
+
+/** Moves or zooms the crop. dx and dy are fractions of the visible part. */
+function moveCrop(dx: number, dy: number, zoomBy = 1) {
+  if (!picture || field('fit').value !== 'crop') return;
+  const area = cropArea(picture.bitmap, original.width / original.height);
+  center.x += (dx * area.w) / picture.bitmap.width;
+  center.y += (dy * area.h) / picture.bitmap.height;
+  field('zoom').value = String(Number(field('zoom').value) * zoomBy);
+  changed();
+}
+/** Calls back with how far the pointer moved, as a fraction of the element, while a button is held. */
+function onDrag(el: HTMLElement, move: (dx: number, dy: number) => void) {
+  el.addEventListener('pointerdown', (e) => { if (e.button === 0) el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove', (e) => {
+    if (el.hasPointerCapture(e.pointerId)) move(e.movementX / el.clientWidth, e.movementY / el.clientHeight);
+  });
+}
+onDrag(original, (dx, dy) => moveCrop(-dx, -dy));
+original.addEventListener('wheel', (e) => {
+  if (!picture || field('fit').value !== 'crop') return;
+  e.preventDefault();
+  moveCrop(0, 0, e.deltaY < 0 ? 1.1 : 1 / 1.1);
+}, { passive: false });
+original.onkeydown = (e) => {
+  const step = { ArrowLeft: [-0.02, 0, 1], ArrowRight: [0.02, 0, 1], ArrowUp: [0, -0.02, 1], ArrowDown: [0, 0.02, 1], '+': [0, 0, 1.1], '=': [0, 0, 1.1], '-': [0, 0, 1 / 1.1] }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  moveCrop(step[0], step[1], step[2]);
+};
+onDrag(view, (dx, dy) => view.scrollBy(-dx * view.clientWidth, -dy * view.clientHeight));
+
+view.addEventListener('pointermove', (e) => {
+  if (!shown) return;
+  const { width, height, build, colors } = shown.result;
+  const box = preview.getBoundingClientRect();
+  const x = Math.floor(((e.clientX - box.left) / box.width) * width), z = Math.floor(((e.clientY - box.top) / box.height) * height);
+  if (x < 0 || z < 0 || x >= width || z >= height) return;
+  const column = (z + 1) * width + x;
+  const block = shown.tops ? shown.tops.block[column] : -1;
+  const what = build
+    ? block < 0 ? 'empty' : `${nameOf(build.palette[block].id)}, height ${shown.tops!.y[column]}`
+    : `color ${colors[z * width + x]}`;
+  hover.textContent = `Column ${x + 1}, row ${z + 1}: ${what}`;
+});
+view.addEventListener('pointerleave', () => (hover.textContent = ''));
+
+field('version').append(...VERSIONS.map((v) => new Option(versionName(v), v)));
+restore();
+listPresets(Object.keys(choices).length ? '' : 'Everything');
+blocksChanged();
+listScopes();

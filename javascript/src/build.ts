@@ -1,0 +1,159 @@
+import { WORLD_HEIGHT, type Block } from './data.ts';
+import { quantize, type PixelImage, type QuantizeOptions, type Stair } from './quantize.ts';
+
+export const MAP = 128;
+
+/** The one source of truth. Preview, parts list and every block file read only this. */
+export interface Build {
+  /** Blocks in x (east), y (up), z (south). z = 0 is the extra north row; the map starts at z = 1. */
+  size: [number, number, number];
+  palette: Block[];
+  /** x, y, z, palette index for each block, one after another. */
+  blocks: Int32Array;
+}
+
+export interface BuildOptions extends Omit<QuantizeOptions, 'maxSteps'> {
+  /** Tallest allowed build, support blocks included. */
+  maxHeight: number;
+  /** Put a support block under every block, or only under those that would fall or pop off. */
+  under: 'needed' | 'all';
+}
+
+/** Height of every block, from the shades. Row 0 is the north row. Empty pixels split a column into loose pieces. */
+function heights(pick: Int32Array, shade: Uint8Array, width: number, rows: number, stair: Stair): Int32Array {
+  const y = new Int32Array(width * (rows + 1));
+  if (stair === 'off') return y;
+  const empty = (x: number, z: number) => z > 0 && pick[(z - 1) * width + x] < 0;
+  const shadeAt = (x: number, z: number) => shade[(z - 1) * width + x];
+  for (let x = 0; x < width; x++) {
+    for (let start = 0; start <= rows; start++) {
+      if (empty(x, start)) continue;
+      let end = start;
+      while (end < rows && !empty(x, end + 1)) end++;
+      if (stair === 'valley') {
+        // As low as possible: each block sits just above the longer of the two slopes leading down from it.
+        for (let z = start + 1; z <= end; z++) {
+          const s = shadeAt(x, z);
+          y[z * width + x] = s === 0 ? 0 : y[(z - 1) * width + x] + (s === 2 ? 1 : 0);
+        }
+        for (let z = end - 1, below = 0; z >= start; z--) {
+          const s = shadeAt(x, z + 1);
+          below = s === 2 ? 0 : below + (s === 0 ? 1 : 0);
+          y[z * width + x] = Math.max(y[z * width + x], below);
+        }
+      } else {
+        let low = 0;
+        for (let z = start + 1; z <= end; z++) {
+          y[z * width + x] = y[(z - 1) * width + x] + shadeAt(x, z) - 1;
+          low = Math.min(low, y[z * width + x]);
+        }
+        for (let z = start; z <= end; z++) y[z * width + x] -= low;
+      }
+      start = end;
+    }
+  }
+  return y;
+}
+
+/** Turns a picture into blocks. Pixels less than half opaque stay empty. `support` is also used for the north row. */
+export function makeBuild(img: PixelImage, choices: Block[], support: Block, o: BuildOptions): Build {
+  if (!choices.length) throw new Error('Turn on at least one block.');
+  const { width, height } = img;
+  const mayNeedSupport = o.under === 'all' || choices.some((b) => b.kind === 2);
+  const maxSteps = Math.max(0, Math.min(o.maxHeight, WORLD_HEIGHT) - 1 - (mayNeedSupport ? 1 : 0));
+  const { pick, shade } = quantize(img, choices.map((b) => b.color), { ...o, maxSteps });
+  if (pick.every((p) => p < 0)) throw new Error('This picture is completely transparent. Choose a fill color or another picture.');
+
+  const y = heights(pick, shade, width, height, o.stair);
+  const needsSupport = (p: number) => o.under === 'all' || choices[p]?.kind === 2;
+  const base = o.under === 'all' || pick.some((p) => p >= 0 && needsSupport(p)) ? 1 : 0;
+  const supportIndex = choices.length;
+  const blocks = new Int32Array(y.length * 8);
+  let n = 0, top = 0;
+  for (let z = 0; z <= height; z++) for (let x = 0; x < width; x++) {
+    const p = z ? pick[(z - 1) * width + x] : supportIndex;
+    if (p < 0) continue;
+    const level = y[z * width + x] + base;
+    top = Math.max(top, level);
+    if (needsSupport(p)) { blocks.set([x, level - 1, z, supportIndex], n); n += 4; }
+    blocks.set([x, level, z, p], n);
+    n += 4;
+  }
+  return { size: [width, top + 1, height + 1], palette: [...choices, support], blocks: blocks.slice(0, n) };
+}
+
+/** Top block of every column: its height and palette index, or -1 where the column is empty. */
+export function topBlocks({ size: [w, , d], blocks }: Build) {
+  const y = new Int32Array(w * d).fill(-1);
+  const block = new Int32Array(w * d).fill(-1);
+  for (let i = 0; i < blocks.length; i += 4) {
+    const c = blocks[i + 2] * w + blocks[i];
+    if (blocks[i + 1] > y[c]) { y[c] = blocks[i + 1]; block[c] = blocks[i + 3]; }
+  }
+  return { y, block };
+}
+
+/** Draws the map the way the game does: each block is shaded by its height against the block to its north. */
+export function mapColors(build: Build): Uint8Array {
+  const [w, , d] = build.size;
+  const { y, block } = topBlocks(build);
+  const ids = new Uint8Array(w * (d - 1));
+  for (let c = w; c < w * d; c++) {
+    if (block[c] < 0) continue; // empty: color 0, transparent
+    const north = y[c - w];
+    ids[c - w] = build.palette[block[c]].color * 4 + (y[c] > north ? 2 : y[c] < north ? 0 : 1);
+  }
+  return ids;
+}
+
+/** Colors for a map file only: all four shades of all colors, which blocks cannot make. */
+export function fileOnlyColors(img: PixelImage, colors: number[], o: QuantizeOptions): Uint8Array {
+  const { pick, shade } = quantize(img, colors, o);
+  return Uint8Array.from(pick, (p, i) => (p < 0 ? 0 : colors[p] * 4 + shade[i]));
+}
+
+/**
+ * Cuts one map out of a bigger build. Its north row is the last row of the map above it: the same blocks at the same
+ * heights, so files placed next to each other overlap without changing anything.
+ */
+export function mapPart({ size: [, sy], palette, blocks }: Build, column: number, row: number): Build {
+  const x0 = column * MAP, z0 = row * MAP;
+  const out: number[] = [];
+  for (let i = 0; i < blocks.length; i += 4) {
+    const x = blocks[i] - x0, z = blocks[i + 2] - z0;
+    if (x >= 0 && x < MAP && z >= 0 && z <= MAP) out.push(x, blocks[i + 1], z, blocks[i + 3]);
+  }
+  return { size: [MAP, sy, MAP + 1], palette, blocks: Int32Array.from(out) };
+}
+
+export interface Part {
+  id: string;
+  color: number;
+  count: number;
+  stack: number;
+}
+
+function toParts(palette: Block[], counts: Int32Array): Part[] {
+  const parts = new Map<string, Part>();
+  palette.forEach(({ id, color, stack }, i) => {
+    if (!counts[i]) return;
+    const p = parts.get(id);
+    if (p) p.count += counts[i];
+    else parts.set(id, { id, color, stack, count: counts[i] });
+  });
+  return [...parts.values()].sort((a, b) => b.count - a.count);
+}
+
+/** Parts for the whole build, and for each map's own file, which includes its north row. Maps go row by row. */
+export function partsLists({ size: [w, , d], palette, blocks }: Build): { whole: Part[]; maps: Part[][] } {
+  const columns = Math.ceil(w / MAP), rows = Math.ceil((d - 1) / MAP);
+  const whole = new Int32Array(palette.length);
+  const maps = Array.from({ length: columns * rows }, () => new Int32Array(palette.length));
+  for (let i = 0; i < blocks.length; i += 4) {
+    const column = Math.floor(blocks[i] / MAP), z = blocks[i + 2], p = blocks[i + 3];
+    whole[p]++;
+    if (z % MAP === 0 && z / MAP < rows) maps[(z / MAP) * columns + column][p]++; // north row of the map below
+    if (z > 0) maps[Math.floor((z - 1) / MAP) * columns + column][p]++;
+  }
+  return { whole: toParts(palette, whole), maps: maps.map((c) => toParts(palette, c)) };
+}

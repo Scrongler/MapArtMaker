@@ -1,0 +1,28 @@
+[package]
+name = "map-art-generator"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Turns pictures into Minecraft Java map art"
+
+[dependencies]
+egui = "0.34"
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std", "winit"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+flate2 = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+rfd = { version = "0.18", default-features = false }
+arboard = "3"
+
+base64 = "0.22"
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.test]
+opt-level = 2

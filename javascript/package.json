@@ -1,0 +1,45 @@
+{
+  "name": "map-art-generator",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test": "tsc && node --test \"test/*.test.ts\"",
+    "build": "tsc && vite build",
+    "exe": "npm run build && electron-builder --win portable --publish never"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vite-plugin-singlefile": "^2.3.4"
+  },
+  "description": "Turns pictures into Minecraft Java map art",
+  "author": "Map Art Generator",
+  "main": "electron/main.cjs",
+  "build": {
+    "appId": "local.mapartgenerator",
+    "productName": "Map Art Generator",
+    "files": [
+      "dist/index.html",
+      "electron/main.cjs"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "electronLanguages": [
+      "en-US"
+    ],
+    "win": {
+      "target": "portable",
+      "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "MapArtGenerator-JavaScript.exe"
+    }
+  }
+}
