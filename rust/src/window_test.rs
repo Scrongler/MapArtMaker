@@ -85,12 +85,33 @@ fn everything_in_the_window_works() {
     arrive(&mut r, 0, Ok((icons(5), String::new())));
     assert!(stored_icons() == icons(4) && r.app.status.contains("own.jar"));
 
+    // The button that saved says so, and nothing else does.
+    r.app.saving = "Save .nbt";
+    r.app.finish(&ctx, Done::Saved(Ok("Saved cat.nbt.".into())));
+    let words = r.frame(vec![]);
+    assert!(words.iter().filter(|(t, _)| t == "✔ Saved").count() == 1 && !words.iter().any(|(t, _)| t == "Save .nbt"));
+    assert!(ctx.fonts_mut(|f| f.has_glyphs(&FontId::proportional(14.0), "✔")));
+    r.app.saved = None;
+
     // An example in one click, then the comparison.
     let title = r.frame(vec![]).iter().find(|(t, _)| t == "Or try an example picture:").unwrap().1;
     r.click_at(title.min + vec2(40.0, 60.0));
     r.ready();
     assert!(r.app.picture.as_ref().unwrap().name == "Hot air balloon" && r.app.made.is_some());
     assert!(!r.frame(vec![]).iter().any(|(t, _)| t == "Or try an example picture:"));
+    // Pointing at a block says how many are needed; a button that is held down sinks, and comes back.
+    let tip = (0..90).find_map(|i| { r.frame(vec![Event::PointerMoved(pos2(100.0, 250.0 + 9.0 * i as f32))]); r.frame(vec![]).into_iter().find(|(t, _)| t.contains(" needed (")) });
+    assert!(tip.is_some());
+    let place = |r: &mut Robot| r.frame(vec![]).iter().find(|(t, _)| t == "Compare settings").unwrap().1;
+    let nbt = |r: &mut Robot| r.frame(vec![]).iter().find(|(t, _)| t == "Save .nbt").unwrap().1;
+    let (still, other) = (nbt(&mut r), place(&mut r));
+    let press = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+    r.frame(press(still.center(), true));
+    assert!((nbt(&mut r).min - still.min - vec2(0.0, 2.0)).length() < 0.1 && place(&mut r) == other);
+    r.frame(vec![Event::PointerMoved(pos2(1.0, 1.0))]);
+    r.frame(press(pos2(1.0, 1.0), false)); // let go elsewhere, or a file window would open
+    assert!(nbt(&mut r) == still);
+
     r.click("Compare settings");
     for _ in 0..400 { if r.app.compared.len() == STYLES.len() { break; } r.frame(vec![]); std::thread::sleep(Duration::from_millis(5)); }
     let before = r.app.made.clone().unwrap();
@@ -322,4 +343,16 @@ fn everything_in_the_window_works() {
     drop(r);
     assert_eq!(Robot::new().app.state, last);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The website has the same colors, and words in them or on them can be read.
+#[test]
+fn accents_match_the_website_and_are_readable() {
+    let css = include_str!("../../javascript/src/style.css");
+    let light = |c: u32| c.to_be_bytes()[1..].iter().zip([0.2126, 0.7152, 0.0722]).map(|(&b, part)| { let v = b as f64 / 255.0; part * if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }).sum::<f64>();
+    let contrast = |a: u32, b: u32| { let (a, b) = (light(a), light(b)); (a.max(b) + 0.05) / (a.min(b) + 0.05) };
+    for (&(key, _, _), (day, night)) in ACCENTS.iter().zip(ACCENT_COLORS) {
+        assert!(css.contains(&format!("--accent: light-dark(#{day:06x}, #{night:06x})")), "{key}");
+        for (a, b) in [(day, 0xffffff), (day, 0xf7f9f5), (night, 0x10201a), (night, 0x1b211e)] { assert!(contrast(a, b) >= 4.5, "{key}: {:.1}", contrast(a, b)); }
+    }
 }

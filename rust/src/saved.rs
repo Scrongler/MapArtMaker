@@ -150,7 +150,11 @@ impl Preset {
     }
 }
 
-/// Everything the window remembers. A project is the same without the presets and theme, plus the picture.
+/// The colors for buttons and highlights, as on the website: key, nothing, name.
+pub const ACCENTS: [(&str, &str, &str); 5] = [("grass", "", "Grass"), ("diamond", "", "Diamond"), ("redstone", "", "Redstone"), ("gold", "", "Gold"), ("amethyst", "", "Amethyst")];
+pub const BACKGROUNDS: [(&str, &str, &str); 4] = [("paper", "", "Paper"), ("stone", "", "Stone bricks"), ("planks", "", "Planks"), ("plain", "", "Plain")];
+
+/// Everything the window remembers. A project is the same without the presets and the look, plus the picture.
 #[derive(Clone, PartialEq, Debug)]
 pub struct State {
     pub settings: Settings,
@@ -166,10 +170,13 @@ pub struct State {
     pub presets: BTreeMap<String, Preset>,
     /// "light dark" follows the computer.
     pub theme: String,
+    /// Keys from `ACCENTS` and `BACKGROUNDS`.
+    pub accent: &'static str,
+    pub background: &'static str,
 }
 impl Default for State {
     fn default() -> Self {
-        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), theme: "light dark".into() }
+        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), theme: "light dark".into(), accent: ACCENTS[0].0, background: BACKGROUNDS[0].0 }
     }
 }
 
@@ -198,6 +205,7 @@ impl State {
         let mut v = self.shared();
         v["presets"] = self.presets.iter().map(|(n, p)| (n.clone(), p.to_json())).collect::<Map<_, _>>().into();
         v["theme"] = self.theme.clone().into();
+        (v["accent"], v["background"]) = (self.accent.into(), self.background.into());
         v.to_string()
     }
     pub fn from_json(text: &str) -> Self {
@@ -206,6 +214,8 @@ impl State {
         s.read_shared(&v);
         s.presets = v["presets"].as_object().into_iter().flatten().filter_map(|(n, p)| Some((n.clone(), Preset::read(p)?))).collect();
         if let Some(t) = v["theme"].as_str().filter(|t| ["light dark", "light", "dark"].contains(t)) { s.theme = t.into(); }
+        if let Some(a) = ACCENTS.iter().find(|a| v["accent"] == a.0) { s.accent = a.0; }
+        if let Some(b) = BACKGROUNDS.iter().find(|b| v["background"] == b.0) { s.background = b.0; }
         s
     }
 
@@ -251,8 +261,10 @@ mod tests {
     fn settings_presets_and_projects_come_back_unchanged() {
         let mut s = changed();
         s.theme = "dark".into();
+        (s.accent, s.background) = ("gold", "planks");
         s.presets.insert("Mine".into(), Preset { choices: s.choices.clone(), banned: s.banned.clone(), support: "granite".into() });
         assert_eq!(State::from_json(&s.to_json()), s);
+        assert_eq!(State::from_json(r#"{ "accent": "pink", "background": 3 }"#), State::default());
         let (name, p) = Preset::from_file(&s.presets["Mine"].to_file("Mine"), "x.json").unwrap();
         assert_eq!((name.as_str(), &p), ("Mine", &s.presets["Mine"]));
 
