@@ -22,12 +22,12 @@ const status = $('status'), errorBox = $('error'), hover = $('hover');
 const original = $<HTMLCanvasElement>('original'), preview = $<HTMLCanvasElement>('preview');
 const before = $<HTMLCanvasElement>('before'), beforeWhat = $<HTMLSelectElement>('before-what'), split = $<HTMLInputElement>('split'), tip = $('block-tip');
 const view = $('view'), sheet = $('sheet');
-const theme = $<HTMLSelectElement>('theme');
+const theme = $<HTMLSelectElement>('theme'), accent = $<HTMLSelectElement>('accent'), background = $<HTMLSelectElement>('background');
 const saveButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-format]')];
 
 interface Preset { choices: Choices; banned: string[]; support: string }
-interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; finished: { build: number; sections: number[] }; place: string[]; presets: Record<string, Preset>; theme: string }
-interface Project extends Omit<Saved, 'presets' | 'theme'> { app: string; center: { x: number; y: number }; picture: { name: string; data: string } }
+interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; finished: { build: number; sections: number[] }; place: string[]; presets: Record<string, Preset>; theme: string; accent: string; background: string }
+interface Project extends Omit<Saved, 'presets' | 'theme' | 'accent' | 'background'> { app: string; center: { x: number; y: number }; picture: { name: string; data: string } }
 
 let choices: Choices = {};
 let banned: string[] = [];
@@ -49,7 +49,7 @@ const send = (r: Request) => worker.postMessage(r);
 worker.onerror = (e) => showError(`The image worker stopped: ${e.message}`);
 worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
   if (r.type === 'compared') return; // only the comparison's own worker sends these
-  if (r.type === 'file') return save(new Blob([r.bytes]), r.name);
+  if (r.type === 'file') return save(new Blob([r.bytes]), r.name, exporting);
   if (r.type === 'error') {
     if (r.id >= lastBuild) showError(r.message);
     if (r.id === lastBuild) clearResult();
@@ -278,7 +278,7 @@ function settings() {
 const STORE = 'map-art-generator';
 function remember() {
   try {
-    localStorage.setItem(STORE, JSON.stringify({ ...settings(), presets, theme: theme.value } satisfies Saved));
+    localStorage.setItem(STORE, JSON.stringify({ ...settings(), presets, theme: theme.value, accent: accent.value, background: background.value } satisfies Saved));
   } catch { /* private windows may not allow saving; the app still works */ }
 }
 
@@ -291,9 +291,11 @@ function restore() {
     const clean = readPreset(p);
     if (clean) presets[name] = clean;
   }
-  theme.value = saved.theme ?? 'light dark';
-  if (!theme.value) theme.value = 'light dark';
-  document.documentElement.dataset.theme = theme.value;
+  for (const [el, value] of [[theme, saved.theme], [accent, saved.accent], [background, saved.background]] as const) {
+    el.value = value ?? '';
+    if (!el.value) el.selectedIndex = 0;
+  }
+  showLook();
   applySettings(saved);
 }
 
@@ -526,16 +528,23 @@ $('palette').onchange = (e) => {
   listPresets();
   changed();
 };
-for (const event of ['pointerover', 'focusin']) $('palette').addEventListener(event, (e) => {
-  const label = (e.target as HTMLElement).closest('label');
-  tip.hidden = !label;
-  if (!label) return;
-  tip.textContent = label.dataset.tip!;
-  const box = label.getBoundingClientRect(), below = box.bottom + 6;
+/** How many of a block this map needs, for its tooltip. */
+function needed(id?: string) {
+  const parts = id && shown?.result.build ? shown.result.parts.whole : undefined, part = parts?.find((p) => p.id === id);
+  if (!parts) return '';
+  if (!part) return '\nNot used in this map';
+  return `\n${part.count} needed${part.count > part.stack ? ` (${amount(part.count, part.stack)})` : ''}`;
+}
+for (const area of ['palette', 'section-view']) for (const event of ['pointerover', 'focusin']) $(area).addEventListener(event, (e) => {
+  const block = (e.target as HTMLElement).closest<HTMLElement>('[data-tip]');
+  tip.hidden = !block;
+  if (!block) return;
+  tip.textContent = block.dataset.tip! + needed(block.querySelector('input')?.value);
+  const box = block.getBoundingClientRect(), below = box.bottom + 6;
   tip.style.left = `${Math.min(box.left, document.documentElement.clientWidth - tip.offsetWidth - 8)}px`;
   tip.style.top = `${below + tip.offsetHeight > innerHeight ? box.top - tip.offsetHeight - 6 : below}px`;
 });
-for (const event of ['pointerleave', 'focusout']) $('palette').addEventListener(event, () => (tip.hidden = true));
+for (const area of ['palette', 'section-view']) for (const event of ['pointerleave', 'focusout']) $(area).addEventListener(event, () => (tip.hidden = true));
 addEventListener('scroll', () => (tip.hidden = true), true); // true: also when only the block list scrolls
 $('search').oninput = search;
 $<HTMLFormElement>('ban-form').onsubmit = (e) => {
@@ -765,7 +774,10 @@ function showSection() {
   for (let z = row && row * SECTION + 1; z <= (row + 1) * SECTION; z++) for (let x = column * SECTION; x < (column + 1) * SECTION; x++) {
     const i = z * result.width + x, block = build.palette[tops.block[i]];
     const cell = document.createElement(block ? 'img' : 'i');
-    if (block) Object.assign(cell, { src: icon(block.id, block.color), alt: '', title: `${nameOf(block.id)}: X ${x0 + x}, Y ${y0 + tops.y[i]}, Z ${z0 + z}` });
+    if (block) {
+      Object.assign(cell, { src: icon(block.id, block.color), alt: '' });
+      cell.dataset.tip = `${nameOf(block.id)}\nX ${x0 + x}, Y ${y0 + tops.y[i]}, Z ${z0 + z}`;
+    }
     cells.push(cell);
   }
   $('section-view').replaceChildren(...cells);
@@ -802,8 +814,8 @@ $('section-next').onclick = () => {
   showSection();
 };
 $('section-view').onpointerover = (e) => {
-  const { title } = e.target as HTMLElement;
-  if (title) $('section-spot').textContent = title;
+  const { tip } = (e.target as HTMLElement).dataset;
+  if (tip) $('section-spot').textContent = tip.replace('\n', ': ');
 };
 
 // ---- Build guide ----
@@ -864,7 +876,7 @@ $('project-save').onclick = () => {
   reader.onerror = () => showError('The picture could not be read again. Choose it once more, then save the project.');
   reader.onload = () => {
     const project: Project = { app: STORE, ...settings(), center, picture: { name: file.name || name, data: reader.result as string } };
-    save(new Blob([JSON.stringify(project)]), `${name}.mapart.json`);
+    save(new Blob([JSON.stringify(project)]), `${name}.mapart.json`, $<HTMLButtonElement>('project-save'));
   };
   reader.readAsDataURL(file);
 };
@@ -891,25 +903,36 @@ $<HTMLInputElement>('project-open').onchange = (e) => {
   input.value = '';
   if (file) openProject(file);
 };
-theme.onchange = () => {
-  document.documentElement.dataset.theme = theme.value;
+function showLook() {
+  for (const el of [theme, accent, background]) document.documentElement.dataset[el.id] = el.value;
+}
+theme.onchange = accent.onchange = background.onchange = () => {
+  showLook();
   remember();
 };
 
-function save(blob: Blob, name: string) {
+let exporting: HTMLButtonElement | undefined; // the button the worker is saving for
+/** Saves a file. The button that asked for it says so for a moment. */
+function save(blob: Blob, name: string, button?: HTMLButtonElement) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
   status.textContent = `Saved ${name}.`;
+  if (!button) return;
+  const words = (button.dataset.words ??= button.textContent!);
+  button.style.minWidth = `${button.offsetWidth}px`; // so nothing beside it moves
+  button.textContent = '✓ Saved';
+  setTimeout(() => (button.textContent = words), 1500);
 }
 saveButtons.forEach((b) => {
   b.onclick = () => {
     if (!picture) return;
     const format = b.dataset.format!, { name } = picture;
-    if (format === 'png') return preview.toBlob((blob) => (blob ? save(blob, `${name}_map.png`) : showError('The preview could not be saved.')));
+    if (format === 'png') return preview.toBlob((blob) => (blob ? save(blob, `${name}_map.png`, b) : showError('The preview could not be saved.')));
     errorBox.hidden = true;
+    exporting = b;
     status.textContent = 'Saving…';
     send({ type: 'export', id: nextId++, format: format as Format, split: field('split').checked, firstMap: number('firstMap'), name });
   };
@@ -929,6 +952,7 @@ for (const b of tabs) b.onclick = () => { showTab(b.dataset.tab!); scrollTo(0, 0
 form.onsubmit = (e) => e.preventDefault();
 form.oninput = (e) => {
   const { name } = e.target as HTMLInputElement;
+  if (!name) return; // the look: nothing to build
   if (name === 'version') blocksChanged();
   else if (name === 'split' || name === 'firstMap') remember();
   else changed();
