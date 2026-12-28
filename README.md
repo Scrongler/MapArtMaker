@@ -27,6 +27,8 @@ Nothing is installed. The apps are not signed, so Windows may warn you the first
 - Lists all materials, with stacks, shulker boxes and chests. Tick a block and its spots fill in on a progress picture.
 - Shows the build one 16 × 16 section at a time, with the blocks it needs, and remembers which sections are finished.
 - Previews the map by day, at sunset, at night, by torch light and in a glow item frame.
+- Point at a block to see how many the map needs.
+- Light and dark theme, five accent colors and four backgrounds.
 - Works out the coordinates to build at.
 
 ![One section of the build, with its place on the map and the blocks it needs](docs/build.png)
