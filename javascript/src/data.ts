@@ -111,3 +111,14 @@ function only(v: Version, keep: (b: Block) => boolean): Choices {
 }
 
 export const nameOf = (id: string) => id.split('_').map((w) => w[0].toUpperCase() + w.slice(1)).join(' ');
+
+/** Brings the presets changed in this window (`before` to `mine`) into the stored ones, which another window may have changed too. */
+export function mergePresets<T>(before: Record<string, T>, mine: Record<string, T>, stored: Record<string, T>): Record<string, T> {
+  const out = { ...stored };
+  for (const name of Object.keys({ ...before, ...mine })) {
+    if (JSON.stringify(before[name]) === JSON.stringify(mine[name])) continue;
+    if (name in mine) out[name] = mine[name];
+    else delete out[name];
+  }
+  return out;
+}

@@ -1,10 +1,11 @@
 import './style.css';
 import MapWorker from './worker.ts?worker&inline';
-import { fingerprint, heightNote, MAP, progressColors, SECTION, sectionParts, storage, topBlocks, type BuildOptions, type Part } from './build.ts';
+import { heightNote, MAP, progressColors, SECTION, sectionParts, storage, topBlocks, type BuildOptions, type Part } from './build.ts';
 import LIGHTS from './lights.json' with { type: 'json' };
-import { blocksOf, COLORS, nameOf, PRESETS, resolveChoices, resolveSupport, rgbOf, versionName, VERSIONS, WATER, type Choices, type Version } from './data.ts';
+import { blocksOf, COLORS, mergePresets, nameOf, PRESETS, resolveChoices, resolveSupport, rgbOf, versionName, VERSIONS, WATER, type Choices, type Version } from './data.ts';
 import { guide } from './guide.ts';
 import { applied, DOWNLOAD_MB, downloadTextures, icon, remembered, useDrawings, useTextures } from './icons.ts';
+import { newestOnly } from './queue.ts';
 import type { Format, Job, Reply, Request, Result, Style } from './worker.ts';
 
 // The build would put a linked icon in a second file; the logo is already inside the page.
@@ -26,18 +27,18 @@ const theme = $<HTMLSelectElement>('theme'), accent = $<HTMLSelectElement>('acce
 const saveButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-format]')];
 
 interface Preset { choices: Choices; banned: string[]; support: string }
-interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; finished: { build: number; sections: number[] }; place: string[]; presets: Record<string, Preset>; theme: string; accent: string; background: string }
-interface Project extends Omit<Saved, 'presets' | 'theme' | 'accent' | 'background'> { app: string; center: { x: number; y: number }; picture: { name: string; data: string } }
+interface Saved { form: Record<string, string | boolean>; choices: Choices; banned: string[]; ticked: string[]; finished: { build: number; sections: number[] }; place: string[]; presets: Record<string, Preset>; crop: { picture: string; x: number; y: number }; theme: string; accent: string; background: string }
+interface Project extends Omit<Saved, 'presets' | 'crop' | 'theme' | 'accent' | 'background'> { app: string; center: { x: number; y: number }; picture: { name: string; data: string } }
 
 let choices: Choices = {};
 let banned: string[] = [];
-let presets: Record<string, Preset> = {};
+let presets: Record<string, Preset> = {}, storedPresets = presets; // and as they were last stored
 let ticked = new Set<string>();
 let finished = new Set<number>(), finishedBuild = 0; // finished sections, and the fingerprint of the build they belong to
-let section = 0, sectionsCleared = false;
+let section = 0;
 let sort: { by: 'name' | 'count' | 'stacks'; down: boolean } = { by: 'count', down: true };
 let picture: { bitmap: ImageBitmap; name: string; file: File } | undefined;
-let center = { x: 0.5, y: 0.5 };
+let center = { x: 0.5, y: 0.5 }, cropOf = ''; // the middle of the crop, and the name and size of the picture it belongs to
 let shown: { result: Result; tops?: ReturnType<typeof topBlocks> } | undefined;
 let previewZoom = 1;
 let lastBuild = 0, nextId = 1, timer = 0;
@@ -46,10 +47,12 @@ let lastBuild = 0, nextId = 1, timer = 0;
 
 const worker = new MapWorker();
 const send = (r: Request) => worker.postMessage(r);
+const builds = newestOnly(send);
 worker.onerror = (e) => showError(`The image worker stopped: ${e.message}`);
 worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
   if (r.type === 'compared') return; // only the comparison's own worker sends these
   if (r.type === 'file') return save(new Blob([r.bytes]), r.name, exporting);
+  builds.done(r.id);
   if (r.type === 'error') {
     if (r.id >= lastBuild) showError(r.message);
     if (r.id === lastBuild) clearResult();
@@ -59,12 +62,6 @@ worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
   shown = { result: r, tops: r.build && topBlocks(r.build) };
   drawColors(preview, r);
   drawColors($<HTMLCanvasElement>('section-map'), r);
-  const lost = !!r.build && finished.size > 0 && fingerprint(r.build) !== finishedBuild;
-  if (lost) {
-    finished.clear();
-    sectionsCleared = true;
-    remember();
-  }
   sheet.style.setProperty('--shape', String(r.width / r.height));
   sheet.style.setProperty('--wall-block', `${100 / 7 / (r.width / MAP)}% ${100 / 7 / (r.height / MAP)}%`); // one map covers one block, as in the game
   listScopes();
@@ -74,10 +71,12 @@ worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
   status.textContent = r.build
     ? `Ready. ${r.build.size[0]} wide, ${r.build.size[1]} high, ${r.build.size[2]} long, with the extra north row.`
     : 'Ready. These colors can only be saved as a map file.';
-  if (lost) status.textContent += ` ${CLEARED}`;
+  if (sectionsHidden()) status.textContent += ` ${HIDDEN}`;
 };
 
-const CLEARED = 'The build changed, so your finished sections were cleared.';
+const HIDDEN = 'The build changed, so your finished sections are hidden. Undo the change to get them back. Ticking a section now starts a new list.';
+/** The finished sections belong to another build. They are kept, in case it comes back. */
+const sectionsHidden = () => !!shown?.result.build && finished.size > 0 && shown.result.print !== finishedBuild;
 
 function showError(message: string) {
   errorBox.textContent = message;
@@ -118,8 +117,12 @@ async function load(file: File | undefined): Promise<void> {
     $<HTMLButtonElement>('project-save').disabled = false;
     $('examples').hidden = true;
     compareBox.hidden = false;
-    center = { x: 0.5, y: 0.5 };
-    field('zoom').value = '1';
+    const opened = `${file.name} ${file.size}`;
+    if (opened !== cropOf) { // the same picture keeps its crop
+      center = { x: 0.5, y: 0.5 };
+      field('zoom').value = '1';
+    }
+    cropOf = opened;
     showTab('pictures');
     changed();
   } catch {
@@ -168,14 +171,10 @@ const number = (name: string) => {
 };
 const version = () => field('version').value as Version;
 
-/** Call after any change: updates what is visible now and rebuilds once things settle. */
-function changed() {
-  for (const el of form.querySelectorAll<HTMLElement>('[data-when]')) {
-    const [name, values] = el.dataset.when!.split('=');
-    el.hidden = !values.split(',').includes(field(name).value);
-  }
-  const columns = number('columns'), rows = number('rows'), maps = columns * rows;
-  $('crop-hint').textContent = field('fit').value === 'crop' ? 'drag to move, scroll to zoom' : '';
+/** The switches that only change how the map is shown. */
+const VIEW = ['mapGrid', 'chunkGrid', 'wall'];
+function showView() {
+  const columns = number('columns'), rows = number('rows');
   for (const [id, on, across, down] of [
     ['map-lines', field('mapGrid').checked, columns, rows],
     ['chunk-lines', field('chunkGrid').checked, columns * 8, rows * 8],
@@ -184,6 +183,17 @@ function changed() {
     $(id).style.backgroundSize = `${100 / across}% ${100 / down}%`;
   }
   view.classList.toggle('on-wall', field('wall').checked);
+}
+
+/** Call after any change: updates what is visible now and rebuilds once things settle. */
+function changed() {
+  for (const el of form.querySelectorAll<HTMLElement>('[data-when]')) {
+    const [name, values] = el.dataset.when!.split('=');
+    el.hidden = !values.split(',').includes(field(name).value);
+  }
+  const columns = number('columns'), rows = number('rows'), maps = columns * rows;
+  $('crop-hint').textContent = field('fit').value === 'crop' ? 'drag to move, scroll to zoom' : '';
+  showView();
   const warning = $('size-warning');
   warning.hidden = maps <= BIG_BUILD;
   warning.textContent = `${maps} maps is a very large build: at least ${(maps * MAP * MAP).toLocaleString('en')} blocks. It can also take a while to preview.`;
@@ -201,6 +211,7 @@ function changed() {
   saveButtons.forEach((b) => (b.disabled = true));
   clearTimeout(timer);
   lastBuild = nextId++; // anything still running is out of date
+  builds.skip();
   timer = window.setTimeout(rebuild, 150);
 }
 
@@ -211,7 +222,7 @@ function rebuild() {
     clearResult();
     return showError(`${columns} × ${rows} is ${columns * rows} maps. This app can make up to ${MAX_MAPS} at once, so split the picture into parts.`);
   }
-  send({ type: 'build', id: lastBuild, job: makeJob(columns * MAP, rows * MAP) });
+  builds.ask({ type: 'build', id: lastBuild, job: makeJob(columns * MAP, rows * MAP) });
   if (beforeWhat.value === 'none') drawBefore();
 }
 
@@ -276,9 +287,22 @@ function settings() {
 }
 
 const STORE = 'map-art-generator';
+/** Takes over presets that another tab has stored meanwhile. */
+function syncPresets() {
+  const stored = readPresets(JSON.parse(localStorage.getItem(STORE) ?? 'null')?.presets);
+  if (!stored) return;
+  const was = JSON.stringify(presets);
+  storedPresets = presets = mergePresets(storedPresets, presets, stored);
+  if (JSON.stringify(presets) !== was) listPresets(presetSelect.value);
+}
+addEventListener('storage', (e) => { if (e.key === STORE) syncPresets(); });
 function remember() {
   try {
-    localStorage.setItem(STORE, JSON.stringify({ ...settings(), presets, theme: theme.value, accent: accent.value, background: background.value } satisfies Saved));
+    syncPresets();
+  } catch { /* unreadable: it is replaced below */ }
+  try {
+    localStorage.setItem(STORE, JSON.stringify({ ...settings(), presets, crop: { picture: cropOf, ...center }, theme: theme.value, accent: accent.value, background: background.value } satisfies Saved));
+    storedPresets = presets;
   } catch { /* private windows may not allow saving; the app still works */ }
 }
 
@@ -287,10 +311,9 @@ function restore() {
   try {
     saved = JSON.parse(localStorage.getItem(STORE) ?? '{}') ?? {};
   } catch { /* unreadable: start fresh */ }
-  for (const [name, p] of Object.entries(saved.presets ?? {})) {
-    const clean = readPreset(p);
-    if (clean) presets[name] = clean;
-  }
+  storedPresets = presets = readPresets(saved.presets) ?? {};
+  const { picture: name, x, y } = saved.crop ?? {};
+  if (typeof name === 'string' && Number.isFinite(x) && Number.isFinite(y)) [cropOf, center] = [name, { x: x!, y: y! }];
   for (const [el, value] of [[theme, saved.theme], [accent, saved.accent], [background, saved.background]] as const) {
     el.value = value ?? '';
     if (!el.value) el.selectedIndex = 0;
@@ -317,7 +340,6 @@ function applySettings(saved: Partial<Saved>) {
   if (Array.isArray(saved.finished?.sections)) {
     finished = new Set(saved.finished.sections.filter((n) => Number.isInteger(n) && n >= 0));
     finishedBuild = saved.finished.build;
-    sectionsCleared = false;
   }
   if (Array.isArray(saved.place)) placeInputs.forEach((el, i) => (el.value = String(saved.place![i] ?? el.defaultValue)));
   const now = readPreset({ choices: saved.choices ?? {}, banned: saved.banned ?? [], support: field('support').value });
@@ -361,14 +383,16 @@ function compare() {
 /** Makes a picture in several styles, in a worker of its own so it never waits for a big build. Only the newest call is shown; without a picture it failed. */
 function styleWorker(show: (index: number, r?: Reply & { type: 'compared' }) => void) {
   let worker: Worker | undefined, last = 0;
+  const jobs = newestOnly((r: Request & { type: 'compare' }) => worker!.postMessage(r));
   return (job: Job, styles: Style[]) => {
     if (!worker) {
       worker = new MapWorker();
       worker.onmessage = ({ data: r }: MessageEvent<Reply>) => {
+        if (r.type !== 'compared' || r.index === styles.length - 1) jobs.done(r.id); // every call has the same number of styles
         if (r.id === last) show(r.type === 'compared' ? r.index : 0, r.type === 'compared' ? r : undefined);
       };
     }
-    worker.postMessage({ type: 'compare', id: ++last, styles, job } satisfies Request);
+    jobs.ask({ type: 'compare', id: ++last, styles, job });
   };
 }
 
@@ -463,7 +487,13 @@ function readPreset(p: unknown): Preset | undefined {
   };
 }
 
+function readPresets(all: unknown): Record<string, Preset> | undefined {
+  if (!all || typeof all !== 'object') return;
+  return Object.fromEntries(Object.entries(all).flatMap(([name, p]) => { const clean = readPreset(p); return clean ? [[name, clean]] : []; }));
+}
+
 function listPresets(selected = '') {
+  if (selected.startsWith('own:') && !presets[selected.slice(4)]) selected = ''; // deleted in another tab
   const own = document.createElement('optgroup');
   own.label = 'Saved by you';
   own.append(...Object.keys(presets).map((n) => new Option(n, `own:${n}`)));
@@ -492,13 +522,14 @@ $<HTMLFormElement>('preset-form').onsubmit = (e) => {
   e.preventDefault();
   const input = $<HTMLInputElement>('preset-name'), name = input.value.trim();
   if (!name) return;
-  presets[name] = currentPreset();
+  presets = { ...presets, [name]: currentPreset() };
   input.value = '';
   listPresets(`own:${name}`);
   remember();
 };
 $('preset-delete').onclick = () => {
-  delete presets[presetSelect.value.slice(4)];
+  const { [presetSelect.value.slice(4)]: _, ...rest } = presets;
+  presets = rest;
   listPresets();
   remember();
 };
@@ -517,7 +548,7 @@ $<HTMLInputElement>('preset-import').onchange = async (e) => {
   const preset = readPreset(data);
   if (!preset) return showError(`"${file.name}" is not a preset saved by this app.`);
   const name = String(data!.name || file.name.replace(/\.json$/, '')).slice(0, 40);
-  presets[name] = preset;
+  presets = { ...presets, [name]: preset };
   listPresets(`own:${name}`);
   presetSelect.dispatchEvent(new Event('change'));
 };
@@ -746,25 +777,27 @@ const sectionX = $<HTMLInputElement>('section-x'), sectionZ = $<HTMLInputElement
 const sectionsAcross = () => shown!.result.width / SECTION;
 const sectionCount = () => sectionsAcross() * (shown!.result.height / SECTION);
 
+const finishedHere = () => (sectionsHidden() ? new Set<number>() : finished);
+
 /** The whole map with the finished sections covered, and the chosen section block by block. */
 function showSection() {
   const { result, tops } = shown ?? {}, build = result?.build;
   $('sections').hidden = !build;
   if (!result || !build || !tops) return;
-  const across = sectionsAcross(), count = sectionCount(), down = count / across;
+  const across = sectionsAcross(), count = sectionCount(), down = count / across, done = finishedHere();
   if (section >= count) section = 0;
   const column = section % across, row = Math.floor(section / across);
   [sectionX.max, sectionZ.max, sectionX.value, sectionZ.value] = [across, down, column + 1, row + 1].map(String);
-  sectionDone.checked = finished.has(section);
-  $<HTMLButtonElement>('section-next').disabled = finished.size >= count;
-  $('section-count').textContent = `${finished.size.toLocaleString('en')} of ${count.toLocaleString('en')} sections finished.`;
-  $('section-cleared').textContent = sectionsCleared ? CLEARED : '';
+  sectionDone.checked = done.has(section);
+  $<HTMLButtonElement>('section-next').disabled = done.size >= count;
+  $('section-count').textContent = `${done.size.toLocaleString('en')} of ${count.toLocaleString('en')} sections finished.`;
+  $('section-cleared').textContent = sectionsHidden() ? HIDDEN : '';
 
   $('section-pick').style.width = `min(100%, 290px, ${(290 * across) / down}px)`;
   const marks = $<HTMLCanvasElement>('section-marks'), g = marks.getContext('2d')!; // one pixel per section
   [marks.width, marks.height] = [across, down];
   g.fillStyle = '#2f9e6bcc';
-  for (const s of finished) g.fillRect(s % across, Math.floor(s / across), 1, 1);
+  for (const s of done) g.fillRect(s % across, Math.floor(s / across), 1, 1);
   Object.assign($('section-here').style, { left: `${(column / across) * 100}%`, top: `${(row / down) * 100}%`, width: `${100 / across}%`, height: `${100 / down}%` });
 
   const [x0, y0, z0] = buildPlace(build).origin;
@@ -802,15 +835,15 @@ $('section-pick').onclick = (e) => {
   goToSection(((e.clientX - left) / width) * across, ((e.clientY - top) / height) * (sectionCount() / across));
 };
 sectionDone.onchange = () => {
+  finished = finishedHere();
   finished[sectionDone.checked ? 'add' : 'delete'](section);
-  finishedBuild = fingerprint(shown!.result.build!);
-  sectionsCleared = false;
+  finishedBuild = shown!.result.print!;
   showSection();
   remember();
 };
 $('section-next').onclick = () => {
-  const count = sectionCount();
-  do section = (section + 1) % count; while (finished.has(section)); // the button is off when all are finished
+  const count = sectionCount(), done = finishedHere();
+  do section = (section + 1) % count; while (done.has(section)); // the button is off when all are finished
   showSection();
 };
 $('section-view').onpointerover = (e) => {
@@ -912,18 +945,18 @@ theme.onchange = accent.onchange = background.onchange = () => {
 };
 
 let exporting: HTMLButtonElement | undefined; // the button the worker is saving for
-/** Saves a file. The button that asked for it says so for a moment. */
+/** Saves a file. The page is not told whether it arrives, or whether a save window was canceled, so it only says that it started. */
 function save(blob: Blob, name: string, button?: HTMLButtonElement) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
-  status.textContent = `Saved ${name}.`;
+  status.textContent = `Download started: ${name}.`;
   if (!button) return;
   const words = (button.dataset.words ??= button.textContent!);
   button.style.minWidth = `${button.offsetWidth}px`; // so nothing beside it moves
-  button.textContent = '✓ Saved';
+  button.textContent = '✓ Started';
   setTimeout(() => (button.textContent = words), 1500);
 }
 saveButtons.forEach((b) => {
@@ -955,6 +988,10 @@ form.oninput = (e) => {
   if (!name) return; // the look: nothing to build
   if (name === 'version') blocksChanged();
   else if (name === 'split' || name === 'firstMap') remember();
+  else if (VIEW.includes(name)) {
+    showView();
+    remember();
+  }
   else changed();
 };
 $('reset-adjust').onclick = () => {

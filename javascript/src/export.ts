@@ -20,7 +20,9 @@ class NbtWriter {
   byte(v: number) { const at = this.room(1); this.view.setUint8(at, v); }
   rawInt(v: number) { const at = this.room(4); this.view.setInt32(at, v); }
   rawString(s: string) {
-    const bytes = new TextEncoder().encode(s); // same as Java's format for the plain text used here
+    // Java's own kind of UTF-8: rare letters are written as two halves of 3 bytes each, not as 4 bytes.
+    const bytes = Array.from({ length: s.length }, (_, i) => s.charCodeAt(i)).flatMap((c) =>
+      c > 0 && c < 0x80 ? [c] : c < 0x800 ? [0xc0 | (c >> 6), 0x80 | (c & 63)] : [0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)]);
     const at = this.room(2 + bytes.length);
     this.view.setUint16(at, bytes.length);
     new Uint8Array(this.view.buffer).set(bytes, at + 2);

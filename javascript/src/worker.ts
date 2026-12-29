@@ -1,4 +1,4 @@
-import { fileOnlyColors, makeBuild, MAP, mapColors, mapPart, partsLists, type Build, type BuildOptions, type Part } from './build.ts';
+import { fileOnlyColors, fingerprint, makeBuild, MAP, mapColors, mapPart, partsLists, type Build, type BuildOptions, type Part } from './build.ts';
 import { COLORS, dataVersion, resolveChoices, resolveSupport, WATER, type Choices, type Version } from './data.ts';
 import { litematic, mapDat, mapDatName, structureNbt } from './export.ts';
 import { adjust, type PixelImage } from './quantize.ts';
@@ -27,6 +27,8 @@ export interface Result {
   colors: Uint8Array;
   /** Missing when the colors cannot be made with blocks. */
   build?: Build;
+  /** The fingerprint of the build. */
+  print?: number;
   parts: { whole: Part[]; maps: Part[][] };
 }
 export type Reply =
@@ -47,7 +49,7 @@ function run(job: Job): Result {
   }
   const support = resolveSupport(version, job.support, job.banned);
   const build = makeBuild(image, blocks.filter((b) => b !== undefined), support, options);
-  return { width, height, colors: mapColors(build), build, parts: partsLists(build) };
+  return { width, height, colors: mapColors(build), build, print: fingerprint(build), parts: partsLists(build) };
 }
 
 async function save({ format, split, firstMap, name }: Request & { type: 'export' }) {

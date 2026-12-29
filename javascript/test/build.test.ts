@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { fileOnlyColors, fingerprint, heightNote, makeBuild, MAP, mapColors, mapPart, partsLists, progressColors, SECTION, sectionParts, storage, topBlocks, type Build, type BuildOptions, type Part } from '../src/build.ts';
-import { blocksOf, dataVersion, PRESETS, resolveChoices, resolveSupport, rgbOf, VERSIONS, type Version } from '../src/data.ts';
+import { blocksOf, dataVersion, mergePresets, PRESETS, resolveChoices, resolveSupport, rgbOf, VERSIONS, type Version } from '../src/data.ts';
 import { litematic, mapDat, mapDatName, structureNbt } from '../src/export.ts';
 import LIGHTS from '../src/lights.json' with { type: 'json' };
 import { guide } from '../src/guide.ts';
 import { adjust, type PixelImage } from '../src/quantize.ts';
+import { newestOnly } from '../src/queue.ts';
 import { zip } from '../src/zip.ts';
 import { parseNbt, readLitematic, readStructure, readZip, type Placed, type ReadFile } from './readers.ts';
 
@@ -300,4 +302,31 @@ test('build guide: maps line up with the game grid, and the height limit is exac
 test('the color table matches the wiki', () => {
   assert.deepEqual([1, 12, 29, 61].map((c) => rgbOf(c * 4 + 2)), [[127, 178, 56], [64, 64, 255], [25, 25, 25], [127, 167, 150]]);
   assert.deepEqual([0, 1, 2, 3].map((s) => rgbOf(4 + s)[0]), [89, 109, 127, 67]); // floor(127 x m / 255)
+});
+
+test('while a build runs, only the newest one waits', () => {
+  const sent: number[] = [], builds = newestOnly(({ id }: { id: number }) => sent.push(id));
+  for (const id of [1, 2, 3]) builds.ask({ id });
+  builds.done(99); // a saved file, not a build
+  assert.deepEqual(sent, [1]);
+  builds.done(1);
+  assert.deepEqual(sent, [1, 3]);
+  builds.ask({ id: 4 });
+  builds.skip();
+  builds.done(3);
+  assert.deepEqual(sent, [1, 3]);
+  builds.ask({ id: 5 });
+  assert.deepEqual(sent, [1, 3, 5]);
+});
+
+test('presets from two windows are both kept', () => {
+  const before = { a: 1, b: 1, c: 1 };
+  // Here: b changed, c deleted, d new. In the other window: a deleted, e new.
+  assert.deepEqual(mergePresets(before, { a: 1, b: 2, d: 1 }, { b: 1, c: 1, e: 1 }), { b: 2, d: 1, e: 1 });
+});
+
+test('rare letters in a name are written the way Java reads them', async () => {
+  const build = make(picture(MAP, MAP, colorful));
+  const file = gunzipSync(await litematic(build, dataVersion(V), 'aé𝒜'));
+  assert.ok(file.includes(Buffer.from([0, 9, 0x61, 0xc3, 0xa9, 0xed, 0xa0, 0xb5, 0xed, 0xb2, 0x9c]))); // the Rust test has the same bytes
 });
