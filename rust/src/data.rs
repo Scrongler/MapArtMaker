@@ -180,6 +180,19 @@ pub fn closest(v: &'static Version, id: &str, banned: &[String]) -> Vec<&'static
     all
 }
 
+/// Swaps every rare block for the closest color among the blocks that are used at least `fewer` times. The ones in `keep` stay.
+/// Also returns how many kinds and spots that changes.
+pub fn swap_rare(v: &'static Version, swaps: &Swaps, counts: &BTreeMap<String, u32>, fewer: u32, keep: &[&str], banned: &[String]) -> (Swaps, usize, u32) {
+    let (mut swaps, mut kinds, mut spots) = (swaps.clone(), 0, 0);
+    for (id, n) in counts.iter().filter(|(id, n)| **n < fewer && !keep.contains(&id.as_str())) {
+        let Some(to) = closest(v, id, banned).into_iter().find(|b| counts.get(&b.id).is_some_and(|n| *n >= fewer)) else { continue };
+        add_swap(&mut swaps, id, &to.id);
+        kinds += 1;
+        spots += n;
+    }
+    (swaps, kinds, spots)
+}
+
 /// "oak_log" -> "Oak Log"
 pub fn name_of(id: &str) -> String {
     let word = |w: &str| w[..1].to_uppercase() + &w[1..];

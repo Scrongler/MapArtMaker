@@ -141,6 +141,15 @@ pub fn top_blocks(build: &Build) -> Vec<Top> {
     tops
 }
 
+/// How many spots of the map each block covers, without the extra north row and what is out of sight.
+pub fn spot_counts(build: &Build, tops: &[Top]) -> std::collections::BTreeMap<String, u32> {
+    let mut counts = vec![0; build.palette.len()];
+    for t in tops[build.size[0]..].iter().filter(|t| t.y >= 0) { counts[t.block as usize] += 1; }
+    let mut out = std::collections::BTreeMap::new();
+    for (b, n) in build.palette.iter().zip(counts).filter(|(_, n)| *n > 0) { *out.entry(b.id.clone()).or_insert(0) += n; }
+    out
+}
+
 /// Draws the map the way the game does: each block is shaded by its height against the block to its north.
 pub fn map_colors(build: &Build, tops: &[Top]) -> Vec<u8> {
     let w = build.size[0];

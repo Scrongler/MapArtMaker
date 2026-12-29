@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { fileOnlyColors, fingerprint, sameSections, heightNote, makeBuild, MAP, mapColors, mapPart, partsLists, progressColors, SECTION, sectionParts, storage, topBlocks, type Build, type BuildOptions, type Part } from '../src/build.ts';
-import { addSwap, blocksOf, closest, dataVersion, mergePresets, packSpots, readSpots, resolveChanges, PRESETS, resolveChoices, resolveSupport, rgbOf, VERSIONS, type Version } from '../src/data.ts';
+import { fileOnlyColors, fingerprint, sameSections, heightNote, makeBuild, MAP, mapColors, mapPart, partsLists, progressColors, SECTION, sectionParts, spotCounts, storage, topBlocks, type Build, type BuildOptions, type Part } from '../src/build.ts';
+import { addSwap, blocksOf, closest, dataVersion, mergePresets, packSpots, readSpots, resolveChanges, PRESETS, resolveChoices, resolveSupport, rgbOf, swapRare, VERSIONS, type Version } from '../src/data.ts';
 import { litematic, mapDat, mapDatName, structureNbt } from '../src/export.ts';
 import LIGHTS from '../src/lights.json' with { type: 'json' };
 import { guide } from '../src/guide.ts';
@@ -355,6 +355,21 @@ test('swaps and paint change blocks, not heights, and only where something is bu
 test('a later swap takes earlier ones along', () => {
   assert.deepEqual(addSwap(addSwap({}, 'a', 'b'), 'b', 'c'), { a: 'c', b: 'c' });
   assert.deepEqual(addSwap({ a: 'b' }, 'b', 'a'), { b: 'a' });
+});
+
+test('rare blocks go to the closest color that is used more often', () => {
+  const img = picture(128, 128, withHoles);
+  const blocks = resolveChoices(V, {}, []).filter((b) => b !== undefined), support = resolveSupport(V, 'cobblestone', []);
+  const build = makeBuild(img, blocks, support, DEFAULTS), counts = spotCounts(build, topBlocks(build).block);
+  assert.equal([...counts.values()].reduce((a, b) => a + b), mapColors(build).filter((c) => c).length);
+  const fewer = [...counts.values()].sort((a, b) => a - b)[3] + 1, kept = [...counts].find(([, n]) => n < fewer)![0];
+  const { swaps, kinds, blocks: spots } = swapRare(V, {}, counts, fewer, [kept, support.id], []);
+  assert.ok(kinds > 0 && kinds === Object.keys(swaps).length && spots < kinds * fewer);
+  const after = makeBuild(img, blocks, support, DEFAULTS, resolveChanges(V, swaps, new Map(), []));
+  for (const [id, n] of spotCounts(after, topBlocks(after).block)) assert.ok(n >= fewer || id === kept || id === support.id, id);
+  const small = new Map([['light_blue_wool', 2], ['blue_wool', 30], ['red_wool', 50]]);
+  assert.deepEqual(swapRare(V, {}, small, 10, [], []), { swaps: { light_blue_wool: 'blue_wool' }, kinds: 1, blocks: 2 }); // the Rust test has the same
+  assert.equal(swapRare(V, {}, small, 99, [], []).kinds, 0); // nothing to go to
 });
 
 test('painted spots and the scaled picture come back as they were', async () => {

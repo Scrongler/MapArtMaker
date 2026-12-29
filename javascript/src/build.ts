@@ -96,6 +96,16 @@ export function makeBuild(img: PixelImage, choices: Block[], support: Block, o: 
   return { size: [width, top + 1, height + 1], palette, blocks: blocks.slice(0, n) };
 }
 
+/** How many spots of the map each block covers, without the extra north row and what is out of sight. */
+export function spotCounts(build: Build, tops: ArrayLike<number>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (let i = build.size[0]; i < tops.length; i++) { // the first row is the extra north row
+    const id = build.palette[tops[i]]?.id;
+    if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** Top block of every column: its height and palette index, or -1 where the column is empty. */
 export function topBlocks({ size: [w, , d], blocks }: Build) {
   const y = new Int32Array(w * d).fill(-1);

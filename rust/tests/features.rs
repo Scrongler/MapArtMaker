@@ -67,6 +67,18 @@ fn chests_count_whole_slots_and_only_tall_builds_get_a_warning() {
 }
 
 #[test]
+fn rare_blocks_go_to_the_closest_color_that_is_used_more_often() {
+    let small = [("light_blue_wool", 2), ("blue_wool", 30), ("red_wool", 50)].map(|(id, n)| (id.to_owned(), n)).into();
+    let v = &versions()[0];
+    assert_eq!(swap_rare(v, &Swaps::new(), &small, 10, &[], &[]), ([("light_blue_wool".into(), "blue_wool".into())].into(), 1, 2));
+    assert_eq!(swap_rare(v, &Swaps::new(), &small, 99, &[], &[]).1, 0); // nothing to go to
+    assert_eq!(swap_rare(v, &Swaps::new(), &small, 10, &["light_blue_wool"], &[]).1, 0);
+    let build = build(1, Stair::Classic, true);
+    let tops = top_blocks(&build);
+    assert_eq!(spot_counts(&build, &tops).values().sum::<u32>() as usize, map_colors(&build, &tops).iter().filter(|c| **c != 0).count());
+}
+
+#[test]
 fn swaps_and_paint_change_blocks_not_heights() {
     let (width, height) = (MAP, MAP);
     let data = (0..width * height).flat_map(|i| [(i % 128 * 2) as u8, (i / 128) as u8, 90, if i == 0 { 0 } else { 255 }]).collect();

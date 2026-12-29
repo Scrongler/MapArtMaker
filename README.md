@@ -6,15 +6,16 @@ Turns a picture into Minecraft Java map art you can build. Your pictures never l
 
 ## Download
 
-Get it from the [Releases page](../../releases/latest). All three do the same job, so pick one:
+Get it from the [Releases page](../../releases/latest). Both do the same job, so pick one:
 
 | File | What it is | Size | Memory |
 |---|---|---|---|
 | `MapArtGenerator-Rust.exe` | Windows app written in Rust | 7 MB | about 50 MB |
-| `MapArtGenerator-JavaScript.exe` | Windows app written in JavaScript (TypeScript and Electron) | 98 MB | about 190 MB |
-| `MapArtGenerator-Website.html` | The same page as the JavaScript app, for any browser | 0.6 MB | |
+| `MapArtGenerator-Website.html` | One page that works in any browser | 0.6 MB | |
 
-Nothing is installed. The apps are not signed, so Windows may warn you the first time: "More info", then "Run anyway".
+Nothing is installed. The Windows app is not signed, so Windows may warn you the first time: "More info", then "Run anyway".
+
+There was also a JavaScript Windows app, the website in a window of its own. Version 1.4.1 was its last; it is still on the Releases page.
 
 ## What it does
 
@@ -25,8 +26,10 @@ Nothing is installed. The apps are not signed, so Windows may warn you the first
 - Compares six dithering and color settings side by side, and shows live what the dither strength does.
 - Block presets, such as survival friendly and no gravity blocks. Save your own and share them as a file.
 - Lists all materials, with stacks, shulker boxes and chests. Tick a block and its spots fill in on a progress picture.
-- Paint: click or drag on the map to change single blocks. Hold Alt and click to take the block under the pointer.
+- Paint: click or drag on the map to change blocks, with a brush of 1, 3 or 5 blocks wide. Hold Alt and click to take the block under the pointer.
 - Swap one block for another everywhere, and see the map first.
+- Remove rare blocks: the ones used only a few times get the closest color the map already uses, so there are fewer kinds to collect.
+- Click a block's picture in the materials list to light up its spots on the map.
 - Undo and redo, also with Ctrl+Z and Ctrl+Y.
 - Type how many of each block you have, and the list shows what is missing.
 - Shows the build one 16 × 16 section at a time, with the blocks it needs, and remembers which sections are finished.
@@ -41,7 +44,7 @@ Nothing is installed. The apps are not signed, so Windows may warn you the first
 
 | Folder | Contents |
 |---|---|
-| [`javascript`](javascript) | The website and the JavaScript Windows app |
+| [`javascript`](javascript) | The website, and the code of the ended JavaScript Windows app |
 | [`rust`](rust) | The Rust Windows app |
 | [`docs`](docs) | Pictures for this page |
 

@@ -362,6 +362,62 @@ fn everything_in_the_window_works() {
     r.ready();
     assert!(count(&r, &from) > 0 && r.app.state.swaps.is_empty());
 
+    // A wider brush, up to the edge of the map. Another picture asks before the paint is lost, and not once it is saved.
+    r.click("Paint");
+    (r.app.brush, r.app.paint_with) = (3, "gold_block".into());
+    for _ in 0..3 { r.frame(vec![]); }
+    let at = r.app.state.paint.clone();
+    for spot in [127.5, 70.5] {
+        let line = r.ctx.read_response(Id::new("split")).unwrap().rect; // the map can have moved
+        r.click_at(pos2(line.center().x, line.top()) + vec2(spot, if spot > 100.0 { 0.5 } else { spot }) / 128.0 * line.height());
+        r.ready();
+    }
+    assert_eq!(count(&r, "gold_block"), 4 + 9);
+    r.click("Paint");
+    r.app.open_path(&ctx, &file("cat2.png"));
+    for _ in 0..3 { r.frame(vec![]); }
+    assert!(r.frame(vec![]).iter().any(|(t, _)| t == LOSE));
+    r.click("Cancel");
+    assert!(r.app.asking.is_none() && r.app.picture_file == "cat.png" && r.app.state.paint.spots.len() == 13);
+    r.app.kept = Some((r.app.state.swaps.clone(), r.app.state.paint.spots.clone()));
+    assert!(r.app.may_lose());
+    r.app.kept = None;
+
+    // The rare blocks go, the painted ones stay.
+    r.click("Remove rare blocks");
+    for _ in 0..10 { r.frame(vec![]); }
+    r.app.fewer = 60;
+    r.frame(vec![]);
+    assert!(r.app.rare.as_ref().unwrap().1.1 > 0);
+    r.click("Replace");
+    r.ready();
+    let made = r.app.made.clone().unwrap();
+    for (id, n) in spot_counts(made.build.as_ref().unwrap(), &made.tops) { assert!(n >= 60 || id == "gold_block" || id == r.app.state.settings.support, "{id} {n}"); }
+    r.frame(vec![ctrl(Key::Z)]);
+    r.ready();
+    assert!(r.app.state.swaps.is_empty());
+    r.app.state.paint = at;
+    r.app.changed(&ctx);
+    r.ready();
+
+    // Clicking a block's picture lights it up on the map; clicking again stops that.
+    let id = r.parts().into_iter().find(|id| *id != r.app.state.settings.support).unwrap();
+    let words = r.frame(vec![]);
+    let top = words.iter().find(|(t, _)| t == "Missing").unwrap().1.bottom();
+    let icon = words.iter().find(|(t, at)| *t == name_of(&id) && at.top() > top).unwrap().1.left_center() - vec2(15.0, 0.0);
+    r.click_at(icon);
+    assert!(r.app.find == id && r.app.find_layer.as_ref().is_some_and(|(_, _, seen)| *seen));
+    r.click_at(icon);
+    r.frame(vec![]);
+    assert!(r.app.find.is_empty() && r.app.find_layer.is_none());
+
+    // Pointing at a block in the section's list lights it up in the section.
+    let words = r.frame(vec![]);
+    let head = words.iter().position(|(t, _)| t == "Blocks for this section").unwrap();
+    r.frame(vec![Event::PointerMoved(words[head + 1].1.center())]);
+    r.frame(vec![]);
+    assert!(words[head + 1].0.starts_with(&name_of(&r.app.section_find)) && !r.app.section_find.is_empty());
+
     // A small window shows one part at a time; a new picture brings its own part back.
     r.width = 500.0;
     let shows = |r: &mut Robot, words: &str| r.frame(vec![]).iter().any(|(t, _)| t == words);
@@ -424,6 +480,27 @@ fn everything_in_the_window_works() {
     assert_eq!(r.app.center, center);
     assert_eq!(r.app.state, state);
     assert!(r.app.made.as_ref().unwrap().colors == colors);
+
+    // A project from before swaps and paint does not take over the ones on screen.
+    let mut old: serde_json::Value = serde_json::from_str(&state.to_project("cat.png", &picture.file, center, None)).unwrap();
+    for key in ["swaps", "paint"] { old.as_object_mut().unwrap().remove(key); }
+    std::fs::write(file("old.mapart.json"), old.to_string()).unwrap();
+    r.app.state.swaps = [("stone".to_owned(), "dirt".to_owned())].into();
+    r.app.state.paint = Paint { place: r.app.place(), spots: [(5, "dirt".to_owned())].into() };
+    r.app.open_path(&ctx, &file("old.mapart.json"));
+    for _ in 0..3 { r.frame(vec![]); }
+    r.click("Open it");
+    assert!(r.app.asking.is_none());
+    r.ready();
+    assert!(r.app.state.swaps.is_empty() && r.app.state.paint.spots.is_empty());
+
+    // The list to copy or save says what you have only when you have something. Same text as the website.
+    let parts = [Part { id: "stone".into(), color: 11, count: 100, stack: 64 }];
+    let mut owned = State::default();
+    assert!(!parts_text(&parts, &owned).contains("have") && !parts_csv(&parts, &owned).contains("Have"));
+    owned.have.insert("stone".into(), 30);
+    assert_eq!(parts_text(&parts, &owned), "[ ] Stone: 100 (1 × 64 + 36), 2 slots = 1 chest or 1 double chest, have 30, missing 70\r\nTotal: 2 slots = 1 chest or 1 double chest\r\n");
+    assert_eq!(parts_csv(&parts, &owned), "Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected,Slots,Chests,Double chests,Have,Missing\r\nStone,minecraft:stone,100,64,1.56,0.06,no,2,1,1,30,70\r\nTotal,,100,,,,,2,1,1,,70\r\n");
 
     (r.app.state.settings.columns, r.app.state.settings.rows) = (100, 100);
     r.app.changed(&ctx);

@@ -129,6 +129,20 @@ export function resolveChanges(v: Version, swaps: Swaps, spots: Spots, banned: s
   return { swap: find(Object.entries(swaps)), paint: find(spots) };
 }
 
+/** Swaps every rare block for the closest color among the blocks that are used at least `fewer` times. The ones in `keep` stay. */
+export function swapRare(v: Version, swaps: Swaps, counts: Map<string, number>, fewer: number, keep: string[], banned: string[]) {
+  const rare = [...counts].filter(([id, n]) => n < fewer && !keep.includes(id));
+  let kinds = 0, blocks = 0;
+  for (const [id, n] of rare) {
+    const to = closest(v, id, banned).find((b) => (counts.get(b.id) ?? 0) >= fewer);
+    if (!to) continue;
+    swaps = addSwap(swaps, id, to.id);
+    kinds++;
+    blocks += n;
+  }
+  return { swaps, kinds, blocks };
+}
+
 /** Painted spots as they are stored: block ID to pixels. */
 export const packSpots = (spots: Spots) => {
   const out: Record<string, number[]> = {};

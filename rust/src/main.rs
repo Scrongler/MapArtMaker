@@ -18,6 +18,7 @@ const READING: &str = "Reading textures…";
 const HIDDEN: &str = "The build changed, so your finished sections are hidden. Undo the change to get them back. Ticking a section now starts a new list.";
 const PAINT_HIDDEN: &str = "The picture sits differently on the map now, so your painted blocks are hidden. Undo the change to get them back.";
 const ERASER: &str = "eraser";
+const LOSE: &str = "Your painted blocks and swaps will be removed, and Undo cannot bring them back. To keep them, cancel and save the project first.\n\nOpen it anyway?";
 /// Steps that can be undone.
 const STEPS: usize = 100;
 /// Largest texture piece; the preview of a big build is cut into these.
@@ -162,6 +163,9 @@ enum Sort { Name, Count, Stacks }
 #[derive(Clone, Copy, PartialEq)]
 enum Scope { Whole, Most, Map(usize) }
 
+/// A picture (name and file) or a project to open.
+enum Opening { Picture(String, Vec<u8>), Project(PathBuf) }
+
 /// Everything a build is made from, for undo and redo.
 #[derive(Clone, PartialEq)]
 struct Step { settings: Settings, choices: Choices, banned: Vec<String>, swaps: Swaps, paint: Paint, center: [f64; 2] }
@@ -185,6 +189,22 @@ struct App {
     paint_with: String,
     /// The spots of the line being drawn, and where it is now.
     stroke: Option<(Spots, [usize; 2])>,
+    /// How wide the brush is, in blocks.
+    brush: usize,
+    /// Blocks used in fewer spots than this count as rare.
+    fewer: u32,
+    /// The swaps that take the rare blocks away, how many kinds and spots that changes, and what it was worked out for.
+    rare: Option<((u64, u32), (Swaps, usize, u32))>,
+    /// The block that is lit up on the map, and the layer that does it.
+    find: String,
+    find_layer: Option<(String, MapTiles, bool)>,
+    /// The block of the section's list that the mouse is on.
+    section_find: String,
+    /// The swaps and paint that were last saved in a project, or came out of one.
+    kept: Option<(Swaps, Spots)>,
+    /// What waits for an answer, because opening it would lose swaps and paint; and whether the answer was yes.
+    asking: Option<Opening>,
+    agreed: bool,
     swap_from: String,
     swap_to: String,
     /// The map as it looks after the swap, and which swap that is.
@@ -268,7 +288,7 @@ impl App {
         let mut app = Self {
             stored: state.to_json(), stored_presets: state.presets.clone(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, made_job: 0, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, preview_zoom: 1.0,
             logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), papers: [drawing(&ctx, PAPER, 26), drawing(&ctx, STONE, 41), drawing(&ctx, PLANKS, 41)], split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
-            preset, past: vec![], future: vec![], now: None, fixed: None, building: String::new(), made_from: None, painting: false, paint_with: String::new(), stroke: None, swap_from: String::new(), swap_to: String::new(), swap_preview: None, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
+            preset, past: vec![], future: vec![], now: None, fixed: None, building: String::new(), made_from: None, painting: false, paint_with: String::new(), stroke: None, brush: 1, fewer: 10, rare: None, find: String::new(), find_layer: None, section_find: String::new(), kept: None, asking: None, agreed: false, swap_from: String::new(), swap_to: String::new(), swap_preview: None, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
         };
         let icons = stored_icons();
         if icons.is_empty() {
@@ -349,10 +369,33 @@ impl App {
         }
     }
 
+    /// Whether nothing would be lost, or the user agreed to it: only swaps and paint that are in no project count.
+    fn may_lose(&mut self) -> bool {
+        if std::mem::take(&mut self.agreed) { return true; }
+        let (swaps, spots) = (&self.state.swaps, &self.state.paint.spots);
+        (swaps.is_empty() && spots.is_empty()) || self.kept.as_ref().is_some_and(|(a, b)| (a, b) == (swaps, spots))
+    }
+    /// Asks before swaps and paint get lost. In the window itself: Windows' own message box never shows here while a file is opened at the start.
+    fn ask_to_lose(&mut self, ctx: &Context) {
+        if self.asking.is_none() { return; }
+        let (mut yes, mut no) = (false, false);
+        let r = Modal::new(Id::new("lose")).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.label(LOSE);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| { yes = ui.button("Open it").blocky().clicked(); no = ui.button("Cancel").blocky().clicked(); });
+        });
+        if !yes { if no || r.should_close() { self.asking = None; } return; }
+        self.agreed = true;
+        match self.asking.take().unwrap() { Opening::Picture(name, file) => self.open_picture(ctx, &name, file), Opening::Project(path) => self.open_project(ctx, &path) }
+        self.agreed = false;
+    }
+
     fn open_picture(&mut self, ctx: &Context, name: &str, bytes: Vec<u8>) {
         let opened = crop_key(name, &bytes);
         match Picture::open(name, bytes) {
             Ok(p) => {
+                if self.state.crop.0 != opened && !self.may_lose() { self.asking = Some(Opening::Picture(name.into(), p.file)); return; }
                 self.picture = Some(Arc::new(p));
                 self.undithered_for = None;
                 self.picture_file = name.into();
@@ -372,6 +415,8 @@ impl App {
 
     fn open_project(&mut self, ctx: &Context, path: &Path) {
         let mut next = self.state.clone();
+        // Projects from before these existed have none, and must not take over the ones on screen.
+        (next.swaps, next.paint) = (Swaps::new(), Paint::default());
         let opened = std::fs::read_to_string(path).ok().and_then(|text| next.open_project(&text));
         let Some(p) = opened else {
             self.error = format!("\"{}\" is not a project saved by this app.", file_name_of(path));
@@ -379,7 +424,9 @@ impl App {
         };
         match Picture::open(&p.picture_name, p.picture) {
             Ok(picture) => {
+                if !self.may_lose() { self.asking = Some(Opening::Project(path.into())); return; }
                 self.state = next;
+                self.kept = Some((self.state.swaps.clone(), self.state.paint.spots.clone()));
                 self.picture = Some(Arc::new(picture));
                 self.undithered_for = None;
                 self.picture_file = p.picture_name;
@@ -403,11 +450,13 @@ impl App {
     }
     /// The words on a save button.
     fn save_label(&self, text: &'static str) -> &'static str { if self.saved.is_some_and(|(b, t)| b == text && t.elapsed() < SAVED) { "✔ Saved" } else { text } }
-    fn save_text(&mut self, name: &str, text: &str) {
+    /// Returns whether it was saved.
+    fn save_text(&mut self, name: &str, text: &str) -> bool {
         if let Some(path) = self.ask_save(name) {
             self.saving = if name.ends_with(".mapart.json") { "Save project" } else { "" };
-            match write_file(&path, text.as_bytes()) { Ok(s) => { self.status = s; self.saved = Some((self.saving, Instant::now())); } Err(e) => self.error = e }
+            match write_file(&path, text.as_bytes()) { Ok(s) => { self.status = s; self.saved = Some((self.saving, Instant::now())); return true; } Err(e) => self.error = e }
         }
+        false
     }
 
     fn paste(&mut self, ctx: &Context) {
@@ -566,8 +615,7 @@ impl App {
             Done::Built(_, Err(e)) => { self.clear_result(); self.status.clear(); self.error = e; }
             Done::Built(id, Ok(made)) => {
                 self.preview = map_tiles(ctx, &made.colors, made.width);
-                self.progress = None;
-                self.section_parts = None;
+                (self.progress, self.find_layer, self.section_parts) = (None, None, None);
                 self.status = match &made.build {
                     Some(b) => format!("Ready. {} wide, {} high, {} long, with the extra north row.", b.size[0], b.size[1], b.size[2]),
                     None => "Ready. These colors can only be saved as a map file.".into(),
@@ -582,7 +630,7 @@ impl App {
                 (self.made, self.made_job) = (Some(made), id);
             }
             Done::Saved(Ok(s)) => { self.status = s; self.saved = Some((self.saving, Instant::now())); }
-            Done::Compared(id, all) => if id == self.last_job { self.compared = all.iter().map(|m| map_texture(ctx, &m.colors, m.width, [0, 0, m.width, m.height])).collect(); }
+            Done::Compared(id, all) => if id == self.last_job { self.compared = all.iter().map(|m| map_texture(ctx, &m.colors, m.width, [0, 0, m.width, m.height], &map_table())).collect(); }
             Done::Undithered(id, colors, width) => if id == self.undithered_job { self.undithered = map_tiles(ctx, &colors, width); }
             Done::Textures(choice, _) if choice < self.applied => if self.status == READING { self.status.clear(); } // a newer choice is showing already
             Done::Textures(0, Err(e)) => self.texture_note = e,
@@ -644,10 +692,44 @@ impl App {
                 self.show_swap(ui, &made);
             });
         }
+        if let Some(build) = &made.build { self.rare_box(ui, &made, build); }
         ui.horizontal_wrapped(|ui| for (from, to) in &self.state.swaps {
             if ui.button(format!("{} → {} ×", name_of(from), name_of(to))).blocky().on_hover_text("Stop this swap").clicked() { stop = Some(from.clone()); }
         });
         if let Some(from) = stop { self.state.swaps.remove(&from); self.changed(&ctx); }
+    }
+
+    fn rare_box(&mut self, ui: &mut Ui, made: &Made, build: &Build) {
+        ui.collapsing("Remove rare blocks", |ui| {
+            let mut go = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Used fewer than");
+                ui.add(DragValue::new(&mut self.fewer).range(2..=999));
+                ui.label("times");
+                if self.rare.as_ref().is_none_or(|(key, _)| *key != (self.made_job, self.fewer)) {
+                    // Painted ones were chosen by hand, and the support block is needed anyway.
+                    let spots = self.spots();
+                    let keep: Vec<&str> = spots.values().map(String::as_str).collect::<BTreeSet<_>>().into_iter().chain([self.state.settings.support.as_str()]).collect();
+                    self.rare = Some(((self.made_job, self.fewer), swap_rare(self.state.settings.version(), &self.state.swaps, &spot_counts(build, &made.tops), self.fewer, &keep, &self.state.banned)));
+                }
+                go = ui.add_enabled(self.rare.as_ref().unwrap().1.1 > 0 && self.up_to_date().is_some(), Button::new("Replace")).blocky().clicked();
+            });
+            let (swaps, kinds, spots) = &self.rare.as_ref().unwrap().1;
+            let s = |n: usize| if n == 1 { "" } else { "s" };
+            ui.weak(if *kinds > 0 { format!("{kinds} kind{} of blocks, {} spot{} in all. Each gets the closest color that this map uses more often. Blocks you painted stay.", s(*kinds), thousands(*spots as u64), s(*spots as usize)) }
+                else { format!("Nothing to replace: no block is used fewer than {} times. Blocks you painted stay.", self.fewer) });
+            if go { self.state.swaps = swaps.clone(); self.changed(&ui.ctx().clone()); }
+        });
+    }
+
+    /// Lights up every spot of one block on the map and darkens the rest.
+    fn light_up(&mut self, ctx: &Context, made: &Made) {
+        let Some(build) = made.build.as_ref().filter(|b| b.palette.iter().any(|b| b.id == self.find)) else { self.find.clear(); self.find_layer = None; return };
+        if self.find_layer.as_ref().is_some_and(|(id, ..)| *id == self.find) { return; }
+        let layer: Vec<u8> = made.colors.iter().zip(&made.tops[made.width..]).map(|(&c, top)| if c == 0 { 0 } else if build.palette[top.block as usize].id == self.find { 2 } else { 1 }).collect();
+        // Yellow, so dark blocks show too.
+        let table = [Color32::TRANSPARENT, Color32::from_black_alpha(0xb0), Color32::from_rgb(0xff, 0xe9, 0x4a)];
+        self.find_layer = Some((self.find.clone(), color_tiles(ctx, &layer, made.width, &table), layer.contains(&2)));
     }
 
     /// Draws the map as it will look, before anything is swapped.
@@ -690,6 +772,8 @@ impl App {
                 rest.sort_unstable();
                 for id in rest { ui.selectable_value(&mut self.paint_with, id.into(), name_of(id)); }
             });
+            ui.label("Brush");
+            ComboBox::from_id_salt("brush").selected_text(format!("{0} × {0}", self.brush)).width(60.0).show_ui(ui, |ui| for n in [1, 3, 5] { ui.selectable_value(&mut self.brush, n, format!("{n} × {n}")); });
             if ui.add_enabled(!self.spots().is_empty(), Button::new("Remove all paint")).blocky().clicked() {
                 self.state.paint = Paint::default();
                 self.changed(&ctx);
@@ -718,7 +802,10 @@ impl App {
             let steps = last[0].abs_diff(to[0]).max(last[1].abs_diff(to[1])).max(1);
             for i in 0..=steps {
                 let [x, z] = [0, 1].map(|k| (last[k] as f64 + (to[k] as f64 - last[k] as f64) * i as f64 / steps as f64).round() as usize);
-                if made.colors[z * made.width + x] != 0 { spots.insert(z * made.width + x, self.paint_with.clone()); } // nothing is built where it is empty
+                let reach = self.brush / 2;
+                for (z, x) in (z.saturating_sub(reach)..=(z + reach).min(made.height - 1)).flat_map(|z| (x.saturating_sub(reach)..=(x + reach).min(made.width - 1)).map(move |x| (z, x))) {
+                    if made.colors[z * made.width + x] != 0 { spots.entry(z * made.width + x).or_insert_with(|| self.paint_with.clone()); } // nothing is built where it is empty
+                }
             }
             *last = to;
         }
@@ -1107,6 +1194,8 @@ impl App {
             let Some(made) = self.made.clone() else { return };
             let scale = size.x / made.width as f32;
             paint_map(ui, &self.preview, rect.min, scale, light);
+            self.light_up(ui.ctx(), &made);
+            if let Some((_, layer, _)) = &self.find_layer { paint_map(ui, layer, rect.min, scale, light); }
             let lines = |every: usize, stroke: Stroke| {
                 for x in (0..=made.width).step_by(every) { ui.painter().vline(rect.min.x + x as f32 * scale, rect.y_range(), stroke); }
                 for y in (0..=made.height).step_by(every) { ui.painter().hline(rect.x_range(), rect.min.y + y as f32 * scale, stroke); }
@@ -1237,6 +1326,10 @@ impl App {
         let north = if row == 0 { format!(" The first row here, at Z {z0}, is the extra north row.") } else { String::new() };
         ui.label(format!("This section covers X {left} to {}, Z {top} to {}.{north}", left + 15, top + 15));
 
+        // Support blocks can all be out of sight; then nothing changes.
+        let seen = |id: &str| (0..SECTION * SECTION).any(|i| { let top = &made.tops[(row * SECTION + 1 + i / SECTION) * made.width + column * SECTION + i % SECTION]; top.y >= 0 && build.palette[top.block as usize].id == id });
+        let lit = std::mem::take(&mut self.section_find);
+        let finding = !lit.is_empty() && seen(&lit);
         let mut spot = "Point at a block to see its name and place.".to_owned();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(16.0, 8.0);
@@ -1269,6 +1362,7 @@ impl App {
                 if block.y < 0 { ui.painter().rect_filled(place, 0.0, ui.visuals().faint_bg_color); continue; }
                 let id = &build.palette[block.block as usize].id;
                 self.paint_icon(ui, place, id);
+                if finding && *id != lit { ui.painter().rect_filled(place, 0.0, ui.visuals().panel_fill.gamma_multiply(0.8)); }
                 if hover.hover_pos().is_some_and(|p| place.contains(p)) {
                     let at = format!("X {}, Y {}, Z {}", x0 + x as i32, y0 + block.y as i32, z0 + z as i32);
                     spot = format!("{}: {at}", name_of(id));
@@ -1282,10 +1376,12 @@ impl App {
         ui.strong("Blocks for this section");
         if self.section_parts.as_ref().is_none_or(|(s, _)| *s != self.section) { self.section_parts = Some((self.section, section_parts(build, self.section))); }
         ui.horizontal_wrapped(|ui| for p in &self.section_parts.as_ref().unwrap().1 {
-            let (place, _) = ui.allocate_exact_size(vec2(ui.max_rect().width().min(330.0), 24.0), Sense::hover());
+            let (place, r) = ui.allocate_exact_size(vec2(ui.max_rect().width().min(330.0), 24.0), Sense::hover());
+            if r.hovered() { self.section_find = p.id.clone(); ui.painter().rect_filled(place, 0.0, ui.visuals().extreme_bg_color); }
             self.paint_icon(ui, Rect::from_min_size(place.min + vec2(0.0, 1.0), Vec2::splat(22.0)), &p.id);
             ui.painter().text(place.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("{}: {} ({})", name_of(&p.id), p.count, amount(p)), FontId::proportional(14.0), ui.visuals().text_color());
         });
+        if self.section_find != lit { ui.ctx().request_repaint(); } // the section is drawn above this list
     }
 
     // ---- Materials ----
@@ -1326,31 +1422,19 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add(text_field(&mut self.parts_search).hint_text("Search materials").desired_width(130.0));
             let on = !parts.is_empty();
-            let text = |s: &Self| parts.iter().map(|p| format!("[{}] {}: {} ({}), {}\r\n", if ticked(s, p) { "x" } else { " " }, name_of(&p.id), p.count, amount(p), chests(std::slice::from_ref(p)))).collect::<String>() + &format!("Total: {}\r\n", chests(&parts));
-            if ui.add_enabled(on, Button::new("Copy")).blocky().clicked() { ui.ctx().copy_text(text(self)); self.status = "Copied the materials list.".into(); }
-            if ui.add_enabled(on, Button::new("TXT")).blocky().clicked() { let t = text(self); self.save_text(&format!("{base}_materials.txt"), &t); }
-            if ui.add_enabled(on, Button::new("CSV")).blocky().clicked() {
-                let mut t = String::from("Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected,Slots,Chests,Double chests\r\n");
-                let chests = |parts: &[Part]| storage(parts).map(|n| n.to_string()).join(",");
-                for p in &parts {
-                    let stacks = p.count as f64 / p.stack as f64;
-                    t += &format!("{},minecraft:{},{},{},{stacks:.2},{:.2},{},{}\r\n", name_of(&p.id), p.id, p.count, p.stack, stacks / 27.0, if ticked(self, p) { "yes" } else { "no" }, chests(std::slice::from_ref(p)));
-                }
-                t += &format!("Total,,{},,,,,{}\r\n", parts.iter().map(|p| p.count as u64).sum::<u64>(), chests(&parts));
-                self.save_text(&format!("{base}_materials.csv"), &t);
-            }
+            if ui.add_enabled(on, Button::new("Copy")).blocky().clicked() { ui.ctx().copy_text(parts_text(&parts, &self.state)); self.status = "Copied the materials list.".into(); }
+            if ui.add_enabled(on, Button::new("TXT")).blocky().clicked() { let t = parts_text(&parts, &self.state); self.save_text(&format!("{base}_materials.txt"), &t); }
+            if ui.add_enabled(on, Button::new("CSV")).blocky().clicked() { let t = parts_csv(&parts, &self.state); self.save_text(&format!("{base}_materials.csv"), &t); }
             if ui.add_enabled(on, Button::new("Untick all")).blocky().clicked() { self.state.ticked.clear(); }
         });
         let said = match self.scope {
             Scope::Most => "The most of each block that any single map needs".into(),
             scope => format!("{} blocks of {} kinds, {}", thousands(parts.iter().map(|p| p.count as u64).sum()), parts.len(), if scope == Scope::Whole { "with the north row and support blocks" } else { "with its own north row; next to a map above, that row is already built" }),
         };
-        // What is still to be collected. Ticked means that all of it is there.
-        let missing = |s: &Self, p: &Part| if ticked(s, p) { 0 } else { (p.count as u64).saturating_sub(s.state.have.get(&p.id).copied().unwrap_or(0)) as u32 };
-        let any_have = parts.iter().any(|p| self.state.have.contains_key(&p.id));
+        let any_have = any_have(&parts, &self.state);
         let mut total = if parts.is_empty() { "Nothing to build yet.".into() } else { format!("{said}. All together: {}.", chests(&parts)) };
         if any_have {
-            let rest: Vec<Part> = parts.iter().map(|p| Part { count: missing(self, p), ..p.clone() }).collect();
+            let rest: Vec<Part> = parts.iter().map(|p| Part { count: missing(p, &self.state), ..p.clone() }).collect();
             let left: u64 = rest.iter().map(|p| p.count as u64).sum();
             total += &if left > 0 { format!(" Still missing: {} blocks, {}.", thousands(left), chests(&rest)) } else { " You have everything.".into() };
         }
@@ -1378,8 +1462,11 @@ impl App {
                     let box_style = &mut ui.visuals_mut().widgets.inactive;
                     (box_style.bg_fill, box_style.bg_stroke.color, box_style.corner_radius) = (box_style.weak_bg_fill, edge, CornerRadius::same(3));
                     let mut changed = ui.checkbox(&mut on, "").on_hover_text("Collected").changed();
-                    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    let (rect, icon) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
                     self.paint_icon(ui, rect, &p.id);
+                    let found = self.find == p.id;
+                    if found || icon.hovered() || icon.has_focus() { ui.painter().rect_stroke(rect, 0.0, if found { Stroke::new(3.0_f32, accent(ui.visuals())) } else { Stroke::new(2.0_f32, edge) }, StrokeKind::Outside); }
+                    if icon.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Find on the map").clicked() { self.find = if found { String::new() } else { p.id.clone() }; }
                     let name = RichText::new(name_of(&p.id));
                     let name = ui.add(Label::new(if on { name.strikethrough().weak() } else { name }).truncate().sense(Sense::click()));
                     if name.clicked() { on = !on; changed = true; }
@@ -1394,7 +1481,7 @@ impl App {
                 if ui.add(DragValue::new(&mut have).range(0..=1_000_000_000u64)).on_hover_text("How many you already have. Drag, or click to type.").changed() {
                     if have > 0 { self.state.have.insert(p.id.clone(), have); } else { self.state.have.remove(&p.id); }
                 }
-                ui.label(thousands(missing(self, p) as u64));
+                ui.label(thousands(missing(p, &self.state) as u64));
                 ui.end_row();
             }
         }));
@@ -1404,6 +1491,7 @@ impl App {
     /// The whole map with only the ticked blocks, whatever the list shows. It stays in sight while the list scrolls.
     fn progress_picture(&mut self, ui: &mut Ui, place: Rect, made: &Made) {
         let Some(build) = &made.build else { return };
+        self.light_up(ui.ctx(), made);
         if self.progress.as_ref().is_none_or(|(_, ticks)| *ticks != self.state.ticked) {
             self.progress = Some((map_tiles(ui.ctx(), &progress_colors(build, &made.colors, &made.tops, &self.state.ticked), made.width), self.state.ticked.clone()));
         }
@@ -1411,12 +1499,13 @@ impl App {
         let place = place.translate(vec2(0.0, down));
         ui.interact(place, Id::new("progress"), Sense::click()); // the list under it must not get the clicks
         ui.painter().rect_filled(place.expand2(vec2(3.0, 0.0)), 0.0, ui.visuals().panel_fill);
-        let text = ui.painter().text(place.min + vec2(0.0, 5.0), Align2::LEFT_TOP, "Progress", FontId::proportional(15.0), ui.visuals().strong_text_color());
-        ui.painter().text(text.right_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "Tick a block to fill in its spots.", FontId::proportional(13.0), quiet(ui.visuals()));
+        let text = ui.painter().text(place.min + vec2(0.0, 5.0), Align2::LEFT_TOP, if self.find_layer.is_some() { name_of(&self.find) } else { "Progress".into() }, FontId::proportional(15.0), ui.visuals().strong_text_color());
+        ui.painter().text(text.right_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, match &self.find_layer { None => "Tick a block to fill it in, or click its picture to find it.", Some((.., true)) => "in yellow, also on the big map.", Some(_) => "is only in the north row or under other blocks." }, FontId::proportional(13.0), quiet(ui.visuals()));
         let height = place.height() - 34.0;
         let map = Rect::from_min_size(place.min + vec2(0.0, 28.0), vec2(height * made.width as f32 / made.height as f32, height));
         empty_background(ui, map);
-        paint_map(ui, &self.progress.as_ref().unwrap().0, map.min, map.width() / made.width as f32, Color32::WHITE);
+        // While a block is lit up it shows here too, because this picture stays in sight.
+        for layer in match &self.find_layer { Some((_, layer, _)) => vec![&self.preview, layer], None => vec![&self.progress.as_ref().unwrap().0] } { paint_map(ui, layer, map.min, map.width() / made.width as f32, Color32::WHITE); }
     }
 
     fn header(&mut self, ui: &mut Ui, wide: bool) {
@@ -1426,7 +1515,9 @@ impl App {
             ui.add(Image::new((self.title.id(), self.title.size_vec2() * 3.0)).tint(ui.visuals().strong_text_color()));
             const PRIVATE: &str = "Your picture stays on this computer.";
             const NOTE: &str = "Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.";
-            if wide { ui.weak(PRIVATE).on_hover_text(NOTE); } else { ui.end_row(); }
+            if wide { ui.weak(PRIVATE).on_hover_text(NOTE); }
+            ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+            if !wide { ui.end_row(); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let before = self.state.theme.clone();
                 let names = [("light dark", "Like the computer"), ("light", "Light"), ("dark", "Dark")];
@@ -1441,7 +1532,7 @@ impl App {
                     let mut state = self.state.clone();
                     state.paint.spots = self.spots();
                     let text = state.to_project(&self.picture_file, &p.file, self.center, pixels.as_ref());
-                    self.save_text(&format!("{}.mapart.json", p.name), &text);
+                    if self.save_text(&format!("{}.mapart.json", p.name), &text) { self.kept = Some((state.swaps, state.paint.spots)); }
                 }
                 if ui.add_enabled(!self.future.is_empty(), Button::new("Redo")).blocky().on_hover_text("Ctrl+Y").clicked() { self.travel(&ctx, false); }
                 if ui.add_enabled(!self.past.is_empty(), Button::new("Undo")).blocky().on_hover_text("Ctrl+Z").clicked() { self.travel(&ctx, true); }
@@ -1536,6 +1627,7 @@ impl App {
             });
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) { ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop"))).rect_stroke(ctx.content_rect().shrink(4.0), 0.0, Stroke::new(3.0_f32, accent(ui.visuals())), StrokeKind::Inside); }
+        self.ask_to_lose(&ctx);
         if !ctx.input(|i| i.pointer.any_down()) { self.remember(); }
     }
 }
@@ -1690,9 +1782,11 @@ fn picture_button(ui: &mut Ui, texture: &TextureHandle, size: Vec2, name: &str, 
 /// Part of a finished map as the game shows it: x, y, width, height.
 /// A map as textures, each with its place on the map: x, y, width, height.
 type MapTiles = Vec<(TextureHandle, [usize; 4])>;
-fn map_tiles(ctx: &Context, colors: &[u8], width: usize) -> MapTiles {
+fn map_tiles(ctx: &Context, colors: &[u8], width: usize) -> MapTiles { color_tiles(ctx, colors, width, &map_table()) }
+/// `table` holds the color of every number in `colors`.
+fn color_tiles(ctx: &Context, colors: &[u8], width: usize, table: &[Color32]) -> MapTiles {
     let height = colors.len() / width;
-    (0..height).step_by(TILE).flat_map(|y| (0..width).step_by(TILE).map(move |x| [x, y, TILE.min(width - x), TILE.min(height - y)])).map(|at| (map_texture(ctx, colors, width, at), at)).collect()
+    (0..height).step_by(TILE).flat_map(|y| (0..width).step_by(TILE).map(move |x| [x, y, TILE.min(width - x), TILE.min(height - y)])).map(|at| (map_texture(ctx, colors, width, at, table), at)).collect()
 }
 fn paint_map(ui: &Ui, map: &MapTiles, corner: Pos2, scale: f32, light: Color32) {
     for (texture, [x, y, w, h]) in map {
@@ -1700,8 +1794,8 @@ fn paint_map(ui: &Ui, map: &MapTiles, corner: Pos2, scale: f32, light: Color32) 
         if ui.is_rect_visible(part) { ui.painter().image(texture.id(), part, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), light); }
     }
 }
-fn map_texture(ctx: &Context, colors: &[u8], width: usize, [x, y, w, h]: [usize; 4]) -> TextureHandle {
-    let table: Vec<Color32> = (0..COLORS as u8 * 4).map(|c| { let [r, g, b] = rgb_of(c); if c < 4 { Color32::TRANSPARENT } else { Color32::from_rgb(r, g, b) } }).collect();
+fn map_table() -> Vec<Color32> { (0..COLORS as u8 * 4).map(|c| { let [r, g, b] = rgb_of(c); if c < 4 { Color32::TRANSPARENT } else { Color32::from_rgb(r, g, b) } }).collect() }
+fn map_texture(ctx: &Context, colors: &[u8], width: usize, [x, y, w, h]: [usize; 4], table: &[Color32]) -> TextureHandle {
     let pixels = (y..y + h).flat_map(|row| colors[row * width + x..][..w].iter().map(|c| table[*c as usize])).collect();
     ctx.load_texture("map", ColorImage::new([w, h], pixels), TextureOptions { minification: TextureFilter::Linear, ..TextureOptions::NEAREST })
 }
@@ -1721,6 +1815,33 @@ fn chests(parts: &[Part]) -> String {
     let some = |n: u32, name: &str| format!("{} {name}{}", thousands(n as u64), if n == 1 { "" } else { "s" });
     let [slots, single, double] = storage(parts);
     format!("{} = {} or {}", some(slots, "slot"), some(single, "chest"), some(double, "double chest"))
+}
+
+/// What is still to be collected. Ticked means that all of it is there.
+fn missing(p: &Part, s: &State) -> u32 {
+    if s.ticked.contains(&p.id) { 0 } else { (p.count as u64).saturating_sub(s.have.get(&p.id).copied().unwrap_or(0)) as u32 }
+}
+fn any_have(parts: &[Part], s: &State) -> bool { parts.iter().any(|p| s.have.contains_key(&p.id)) }
+/// The materials list for Copy and TXT, the same words as on the website.
+fn parts_text(parts: &[Part], s: &State) -> String {
+    let more = any_have(parts, s); // what you have, only when it is used
+    let line = |p: &Part| {
+        let owned = if more { format!(", have {}, missing {}", s.have.get(&p.id).copied().unwrap_or(0), missing(p, s)) } else { String::new() };
+        format!("[{}] {}: {} ({}), {}{owned}\r\n", if s.ticked.contains(&p.id) { "x" } else { " " }, name_of(&p.id), p.count, amount(p), chests(std::slice::from_ref(p)))
+    };
+    parts.iter().map(line).collect::<String>() + &format!("Total: {}\r\n", chests(parts))
+}
+fn parts_csv(parts: &[Part], s: &State) -> String {
+    let more = any_have(parts, s); // two more columns, only when they are used
+    let stored = |parts: &[Part]| storage(parts).map(|n| n.to_string()).join(",");
+    let mut t = format!("Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected,Slots,Chests,Double chests{}\r\n", if more { ",Have,Missing" } else { "" });
+    for p in parts {
+        let stacks = p.count as f64 / p.stack as f64;
+        let owned = if more { format!(",{},{}", s.have.get(&p.id).copied().unwrap_or(0), missing(p, s)) } else { String::new() };
+        t += &format!("{},minecraft:{},{},{},{stacks:.2},{:.2},{},{}{owned}\r\n", name_of(&p.id), p.id, p.count, p.stack, stacks / 27.0, if s.ticked.contains(&p.id) { "yes" } else { "no" }, stored(std::slice::from_ref(p)));
+    }
+    let owned = if more { format!(",,{}", parts.iter().map(|p| missing(p, s) as u64).sum::<u64>()) } else { String::new() };
+    t + &format!("Total,,{},,,,,{}{owned}\r\n", parts.iter().map(|p| p.count as u64).sum::<u64>(), stored(parts))
 }
 
 /// Real textures from last time: 1024 bytes per icon after its name.

@@ -1,8 +1,9 @@
 import './style.css';
+import { version as APP_VERSION } from '../package.json';
 import MapWorker from './worker.ts?worker&inline';
-import { heightNote, MAP, progressColors, sameSections, SECTION, sectionParts, storage, topBlocks, type BuildOptions, type Part } from './build.ts';
+import { heightNote, MAP, progressColors, sameSections, SECTION, sectionParts, spotCounts, storage, topBlocks, type BuildOptions, type Part } from './build.ts';
 import LIGHTS from './lights.json' with { type: 'json' };
-import { addSwap, blocksOf, closest, COLORS, mergePresets, nameOf, packSpots, PRESETS, readSpots, resolveChoices, resolveSupport, rgbOf, versionName, VERSIONS, WATER, type Choices, type Spots, type Swaps, type Version } from './data.ts';
+import { addSwap, blocksOf, closest, COLORS, mergePresets, nameOf, packSpots, PRESETS, readSpots, resolveChoices, resolveSupport, rgbOf, swapRare, versionName, VERSIONS, WATER, type Choices, type Spots, type Swaps, type Version } from './data.ts';
 import { guide } from './guide.ts';
 import { applied, DOWNLOAD_MB, downloadTextures, icon, remembered, useDrawings, useTextures } from './icons.ts';
 import { pack, unpack, type Packed } from './pack.ts';
@@ -17,6 +18,7 @@ const MAX_MAPS = 256; // more than this can run a browser tab out of memory
 const BIG_BUILD = 16;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+$('app-version').textContent = `v${APP_VERSION}`;
 const form = $<HTMLFormElement>('settings');
 const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
 const presetSelect = $<HTMLSelectElement>('preset');
@@ -51,6 +53,8 @@ let now: Step | undefined; // what the newest build is made from
 const past: Step[] = [], future: Step[] = [];
 let shown: { result: Result; tops?: ReturnType<typeof topBlocks>; step: Step; picture: typeof picture; place: string } | undefined;
 let building = ''; // the place of the build that was asked for last
+let kept = ''; // the swaps and paint that were last saved in a project, or came out of one
+let find = ''; // the block that is lit up on the map
 let previewZoom = 1;
 let lastBuild = 0, nextId = 1, timer = 0;
 
@@ -136,13 +140,20 @@ function showHeight() {
 
 // ---- Picture ----
 
-async function load(file: File | undefined): Promise<void> {
+const work = () => JSON.stringify([swaps, packSpots(paint.spots)]);
+const LOSE = 'Your painted blocks and swaps will be removed, and Undo cannot bring them back. To keep them, cancel and save the project first.\n\nOpen it anyway?';
+/** Asks before swaps and paint that are in no project get lost. */
+const mayLose = () => ['[{},{}]', kept].includes(work()) || confirm(LOSE);
+
+async function load(file: File | undefined, asked = false): Promise<void> {
   if (!file) return;
   if (/\.json$/i.test(file.name)) return openProject(file);
   if (/\.jar$/i.test(file.name)) return loadTextures(file);
   errorBox.hidden = true;
   try {
     const bitmap = await createImageBitmap(file); // GIF: first frame
+    const opened = `${file.name} ${file.size}`;
+    if (opened !== cropOf && !asked && !mayLose()) return bitmap.close();
     picture?.bitmap.close();
     const name = file.name.replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'map-art';
     picture = { bitmap, name, file };
@@ -150,7 +161,6 @@ async function load(file: File | undefined): Promise<void> {
     $<HTMLButtonElement>('project-save').disabled = false;
     $('examples').hidden = true;
     compareBox.hidden = false;
-    const opened = `${file.name} ${file.size}`;
     if (opened !== cropOf) { // the same picture keeps its crop, paint and swaps
       [swaps, paint, fixed, now] = [{}, { place: '', spots: NO_SPOTS }, undefined, undefined];
       past.length = future.length = 0;
@@ -768,7 +778,7 @@ function listScopes() {
   if (!scope.value) scope.value = 'whole';
   listParts();
   listSwaps();
-  drawProgress();
+  drawFind();
 }
 scope.onchange = listParts;
 $('parts-search').oninput = listParts;
@@ -778,13 +788,33 @@ function amount(count: number, stack: number): string {
   return [stacks && `${stacks} × ${stack}`, rest].filter(Boolean).join(' + ');
 }
 
-/** The whole map with only the ticked blocks, whatever the list shows. */
+/** Lights up every spot of one block on the map and darkens the rest. */
+function drawFind() {
+  const { result, tops } = shown ?? {}, build = result?.build, canvas = $<HTMLCanvasElement>('find');
+  if (!build?.palette.some((b) => b.id === find)) find = '';
+  canvas.hidden = !find;
+  for (const b of document.querySelectorAll<HTMLButtonElement>('.find')) b.ariaPressed = String(b.value === find);
+  if (find) {
+    const { width, height, colors } = result!, image = new ImageData(width, height), pixels = new Uint32Array(image.data.buffer);
+    [canvas.width, canvas.height] = [width, height];
+    colors.forEach((c, i) => (pixels[i] = !c ? 0 : build!.palette[tops!.block[i + width]].id === find ? 0xff4ae9ff : 0xb0000000)); // yellow, so dark blocks show too
+    canvas.getContext('2d')!.putImageData(image, 0, 0);
+  }
+  drawProgress();
+}
+
+/** The whole map with only the ticked blocks, whatever the list shows. While a block is lit up, that instead: this picture stays in sight. */
 function drawProgress() {
   const { result, tops } = shown ?? {};
   $('progress-box').hidden = !tops;
   if (!result || !tops) return;
   const canvas = $<HTMLCanvasElement>('progress');
-  drawColors(canvas, { ...result, colors: progressColors(result.build!, result.colors, tops.block, ticked) });
+  drawColors(canvas, find ? result : { ...result, colors: progressColors(result.build!, result.colors, tops.block, ticked) });
+  if (find) canvas.getContext('2d')!.drawImage($<HTMLCanvasElement>('find'), 0, 0);
+  $('progress-title').textContent = find ? nameOf(find) : 'Progress';
+  $('progress-note').textContent = !find ? 'Tick a block to fill it in, or click its picture to find it.'
+    : spotCounts(result.build!, tops.block).has(find) ? 'in yellow, also on the big map.'
+    : 'is only in the north row or under other blocks.';
   canvas.style.width = `min(100%, 38vh * ${result.width / result.height})`;
 }
 
@@ -813,9 +843,16 @@ function listParts() {
     ...parts.filter((p) => nameOf(p.id).toLowerCase().includes(words)).map((part) => {
       const { id, color, count, stack } = part;
       const row = document.createElement('tr'), name = document.createElement('th'), image = document.createElement('img');
-      const label = document.createElement('label'), tick = document.createElement('input'), text = document.createElement('span');
+      const tick = document.createElement('input'), text = document.createElement('label');
+      const cell = document.createElement('div'), show = document.createElement('button');
+      Object.assign(show, { type: 'button', className: 'find', value: id, title: 'Find on the map', ariaLabel: `Find ${nameOf(id)} on the map`, ariaPressed: String(id === find) });
+      show.append(image);
+      show.onclick = () => {
+        find = find === id ? '' : id;
+        drawFind();
+      };
       Object.assign(image, { src: icon(id, color), alt: '', width: 20, height: 20 });
-      Object.assign(tick, { type: 'checkbox', checked: ticked.has(id), title: 'Collected' });
+      Object.assign(tick, { type: 'checkbox', id: `tick-${id}`, checked: ticked.has(id), title: 'Collected' });
       const own = document.createElement('input');
       Object.assign(own, { type: 'number', min: '0', step: '1', placeholder: '0', value: String(have[id] ?? ''), ariaLabel: `How many ${nameOf(id)} you have` });
       const showMissing = () => {
@@ -839,9 +876,10 @@ function listParts() {
       row.classList.toggle('collected', tick.checked);
       text.className = 'name';
       text.textContent = nameOf(id);
-      label.append(tick, image, text);
+      text.htmlFor = tick.id;
+      cell.append(tick, show, text);
       name.scope = 'row';
-      name.append(label);
+      name.append(cell);
       row.append(name);
       for (const text of [count.toLocaleString('en'), amount(count, stack), (count / stack / 27).toFixed(2), chestsShort({ count, stack })]) row.insertCell().textContent = text;
       row.insertCell().append(own);
@@ -921,6 +959,7 @@ function refill(select: HTMLSelectElement, options: HTMLElement[]) {
 /** The blocks to choose from for swapping and painting. */
 function listTargets() {
   const here = shown?.result.build ? shown.result.parts.whole.map((p) => p.id) : [];
+  showRare();
   swapBox.hidden = !here.length;
   $('paint-clear').toggleAttribute('disabled', !spots().size);
   const group = (label: string, options: HTMLElement[]) => { const g = document.createElement('optgroup'); g.label = label; g.append(...options); return g; };
@@ -961,6 +1000,31 @@ $('swap-go').onclick = () => {
   listSwaps();
   changed();
 };
+
+const rareBox = $('rare-box'), rareFewer = $<HTMLInputElement>('rare-fewer');
+/** The swaps that take the rare blocks away. Painted ones were chosen by hand, and the support block is needed anyway. */
+function rare() {
+  const { result, tops } = shown ?? {}, fewer = Math.max(2, Math.min(999, Math.floor(rareFewer.valueAsNumber) || 10));
+  return result?.build && tops && { fewer, ...swapRare(version(), swaps, spotCounts(result.build, tops.block), fewer, [field('support').value, ...spots().values()], banned) };
+}
+function showRare() {
+  const found = rare();
+  rareBox.hidden = !found;
+  if (!found) return;
+  const { fewer, kinds, blocks } = found;
+  $<HTMLButtonElement>('rare-go').disabled = !kinds;
+  $('rare-note').textContent = kinds
+    ? `${kinds} ${kinds === 1 ? 'kind' : 'kinds'} of blocks, ${blocks.toLocaleString('en')} ${blocks === 1 ? 'spot' : 'spots'} in all. Each gets the closest color that this map uses more often. Blocks you painted stay.`
+    : `Nothing to replace: no block is used fewer than ${fewer} times. Blocks you painted stay.`;
+}
+rareFewer.oninput = showRare;
+$('rare-go').onclick = () => {
+  const found = rare();
+  if (!found?.kinds) return;
+  swaps = found.swaps;
+  listSwaps();
+  changed();
+};
 function listSwaps() {
   $('swaps').replaceChildren(...Object.entries(swaps).map(([from, to]) => {
     const item = document.createElement('li'), button = document.createElement('button');
@@ -994,17 +1058,20 @@ function spotAt(e: PointerEvent) {
   return x < 0 || z < 0 || x >= width || z >= height ? undefined : { x, z };
 }
 let stroke: Map<number, string> | undefined, last = { x: 0, z: 0 };
-/** Paints a line from the last spot. The preview shows it at once; the build follows when the button is let go. */
+/** Paints a line from the last spot, as wide as the brush. The preview shows it at once; the build follows when the button is let go. */
 function strokeTo(to: { x: number; z: number }) {
-  const { width, colors } = shown!.result, id = paintWith.value, block = blocksOf(version()).find((b) => b.id === id);
+  const { width, height, colors } = shown!.result, reach = (Number($<HTMLSelectElement>('brush').value) - 1) / 2, id = paintWith.value, block = blocksOf(version()).find((b) => b.id === id);
   const g = preview.getContext('2d')!, steps = Math.max(1, Math.abs(to.x - last.x), Math.abs(to.z - last.z));
   for (let i = 0; i <= steps; i++) {
-    const [x, z] = [Math.round(last.x + ((to.x - last.x) * i) / steps), Math.round(last.z + ((to.z - last.z) * i) / steps)], at = z * width + x;
-    if (!colors[at]) continue; // nothing is built there
-    stroke!.set(at, id);
-    if (!block) continue;
-    g.fillStyle = `rgb(${rgbOf(block.color * 4 + (colors[at] & 3))})`;
-    g.fillRect(x, z, 1, 1);
+    const [cx, cz] = [Math.round(last.x + ((to.x - last.x) * i) / steps), Math.round(last.z + ((to.z - last.z) * i) / steps)];
+    for (let z = Math.max(0, cz - reach); z <= Math.min(height - 1, cz + reach); z++) for (let x = Math.max(0, cx - reach); x <= Math.min(width - 1, cx + reach); x++) {
+      const at = z * width + x;
+      if (!colors[at] || stroke!.has(at)) continue; // nothing is built there, or it is painted already
+      stroke!.set(at, id);
+      if (!block) continue;
+      g.fillStyle = `rgb(${rgbOf(block.color * 4 + (colors[at] & 3))})`;
+      g.fillRect(x, z, 1, 1);
+    }
   }
   last = to;
 }
@@ -1073,17 +1140,24 @@ function showSection() {
     const cell = document.createElement(block ? 'img' : 'i');
     if (block) {
       Object.assign(cell, { src: icon(block.id, block.color), alt: '' });
+      cell.dataset.block = block.id;
       cell.dataset.tip = `${nameOf(block.id)}\nX ${x0 + x}, Y ${y0 + tops.y[i]}, Z ${z0 + z}`;
     }
     cells.push(cell);
   }
   $('section-view').replaceChildren(...cells);
+  $('section-view').classList.remove('finding');
   $('section-spot').textContent = 'Point at a block to see its name and place.';
   $('section-parts').replaceChildren(
     ...sectionParts(build, section).map(({ id, color, count, stack }) => {
       const li = document.createElement('li'), image = document.createElement('img');
       Object.assign(image, { src: icon(id, color), alt: '' });
       li.append(image, `${nameOf(id)}: ${count} (${amount(count, stack)})`);
+      li.onpointerenter = () => {
+        for (const cell of cells) cell.classList.toggle('found', cell.dataset.block === id);
+        $('section-view').classList.toggle('finding', cells.some((cell) => cell.dataset.block === id)); // support blocks can all be out of sight
+      };
+      li.onpointerleave = () => $('section-view').classList.remove('finding');
       return li;
     }),
   );
@@ -1176,6 +1250,7 @@ $('project-save').onclick = () => {
     const pixels = columns * rows <= MAX_MAPS ? await pack(makeJob(columns * MAP, rows * MAP).image) : undefined;
     const project: Project = { app: STORE, ...settings(), paint: { spots: packSpots(spots()) }, pixels, center, picture: { name: file.name || name, data: reader.result as string } };
     save(new Blob([JSON.stringify(project)]), `${name}.mapart.json`, $<HTMLButtonElement>('project-save'));
+    kept = JSON.stringify([project.swaps, project.paint.spots]);
   };
   reader.readAsDataURL(file);
 };
@@ -1185,8 +1260,9 @@ async function openProject(file: File) {
     const project: Project = JSON.parse(await file.text());
     if (project.app !== STORE || !project.picture.data.startsWith('data:')) throw new Error();
     const blob = await (await fetch(project.picture.data)).blob(), image = await unpack(project.pixels);
+    if (!mayLose()) return;
     const before = picture;
-    await load(new File([blob], String(project.picture.name).replace(/\.json$/i, ''), { type: blob.type }));
+    await load(new File([blob], String(project.picture.name).replace(/\.json$/i, ''), { type: blob.type }), true);
     if (picture === before) return; // the picture inside is damaged; load() has said so
     [swaps, paint, fixed, now] = [{}, { place: '', spots: NO_SPOTS }, undefined, undefined];
     past.length = future.length = 0;
@@ -1198,6 +1274,7 @@ async function openProject(file: File) {
     blocksChanged(); // this also moves the crop inside the picture
     paint = { ...paint, place: place() };
     if (image) fixed = { framing: framing(), image };
+    kept = work();
     remember();
   } catch {
     showError(`"${file.name}" is not a project saved by this app.`);

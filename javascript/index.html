@@ -14,7 +14,7 @@
       <img src="/build/icon.png" alt="" width="256" height="256" />
       <div>
         <h1>Map Art Generator</h1>
-        <p>Your picture stays on this computer.</p>
+        <p>Your picture stays on this computer. <span id="app-version"></span></p>
       </div>
       <div class="bar">
         <button type="button" id="undo" title="Ctrl+Z" disabled>Undo</button>
@@ -93,6 +93,7 @@
           <p id="light-note" class="note" hidden></p>
           <div id="paint-bar" class="bar" hidden>
             <label>Paint with <select id="paint-block" autocomplete="off"></select></label>
+            <label>Brush <select id="brush" autocomplete="off"><option value="1">1 × 1</option><option value="3">3 × 3</option><option value="5">5 × 5</option></select></label>
             <button type="button" id="paint-clear" disabled>Remove all paint</button>
             <span class="note">Click or drag on the map. Hold Alt and click to take the block under the pointer.</span>
           </div>
@@ -100,6 +101,7 @@
             <div id="wall">
               <div id="sheet">
                 <canvas id="preview" width="128" height="128" role="img" aria-label="Preview of the finished map"></canvas>
+                <canvas id="find" aria-hidden="true" hidden></canvas>
                 <div id="chunk-lines" hidden></div>
                 <div id="map-lines" hidden></div>
                 <div id="before-box">
@@ -210,10 +212,18 @@
           <p id="swap-note" class="note"></p>
           <canvas id="swap-map" role="img" aria-label="The map after this swap"></canvas>
         </details>
+        <details id="rare-box" hidden>
+          <summary>Remove rare blocks</summary>
+          <div class="bar">
+            <label>Used fewer than <input id="rare-fewer" type="number" min="2" max="999" value="10" autocomplete="off" /> times</label>
+            <button type="button" id="rare-go">Replace</button>
+          </div>
+          <p id="rare-note" class="note"></p>
+        </details>
         <ul id="swaps" class="chips" aria-label="Swapped blocks"></ul>
         <figure id="progress-box" hidden>
-          <figcaption>Progress <span class="note">Tick a block to fill in its spots.</span></figcaption>
-          <canvas id="progress" role="img" aria-label="The whole map with only the ticked blocks filled in"></canvas>
+          <figcaption><span id="progress-title">Progress</span> <span id="progress-note" class="note"></span></figcaption>
+          <canvas id="progress" role="img" aria-labelledby="progress-title progress-note"></canvas>
         </figure>
         <div class="wide">
         <table>
