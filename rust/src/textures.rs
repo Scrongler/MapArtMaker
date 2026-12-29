@@ -241,8 +241,9 @@ mod tests {
 
     /// Uses the internet: set MOJANG_JAR to the path of the same game file (26.4.1) to compare with.
     #[test]
+    #[ignore = "needs the internet and MOJANG_JAR"]
     fn the_download_gives_the_same_icons_as_the_whole_game_file() {
-        let Ok(path) = std::env::var("MOJANG_JAR") else { return };
+        let path = std::env::var("MOJANG_JAR").unwrap();
         let mut whole = from_game_file(std::fs::read(path).unwrap()).unwrap();
         whole.remove("white_candle"); // its picture is stored far away from the rest, so it keeps its drawing
         let loaded = from_mojang().unwrap();
@@ -251,8 +252,9 @@ mod tests {
 
     /// Needs a real game file: set MINECRAFT_JAR to its path.
     #[test]
+    #[ignore = "needs MINECRAFT_JAR"]
     fn reads_every_texture_from_a_real_game_file() {
-        let Ok(path) = std::env::var("MINECRAFT_JAR") else { return };
+        let path = std::env::var("MINECRAFT_JAR").unwrap();
         let found = from_game_file(std::fs::read(path).unwrap()).unwrap();
         let version = versions().iter().find(|v| v.id == "26.3").unwrap();
         let missing: Vec<_> = version.blocks.iter().filter(|b| !found.contains_key(&b.id)).map(|b| &b.id).collect();

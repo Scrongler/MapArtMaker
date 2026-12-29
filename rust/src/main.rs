@@ -15,7 +15,7 @@ const MAX_MAPS: u32 = 256;
 const BIG_BUILD: u32 = 16;
 const SAVED: Duration = Duration::from_millis(1500);
 const READING: &str = "Reading textures…";
-const CLEARED: &str = "The build changed, so your finished sections were cleared.";
+const HIDDEN: &str = "The build changed, so your finished sections are hidden. Undo the change to get them back. Ticking a section now starts a new list.";
 /// Largest texture piece; the preview of a big build is cut into these.
 const TILE: usize = 1024;
 /// Icons next to each other in their sheet. Each has its own edge repeated around it, so no sliver of a neighbor shows.
@@ -145,6 +145,8 @@ fn work(tasks: Receiver<Task>, done: Sender<Done>, ctx: Context) {
     }
 }
 
+/// Tells pictures apart, to give the same one its crop back.
+fn crop_key(name: &str, file: &[u8]) -> String { format!("{name} {}", file.len()) }
 fn file_name_of(path: &Path) -> String { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
 fn write_file(path: &Path, bytes: &[u8]) -> Result<String, String> {
     std::fs::write(path, bytes).map(|_| format!("Saved {}.", file_name_of(path))).map_err(|e| format!("\"{}\" could not be saved: {e}", file_name_of(path)))
@@ -159,10 +161,14 @@ enum Scope { Whole, Most, Map(usize) }
 struct App {
     state: State,
     stored: String,
+    /// The presets as they were last stored.
+    stored_presets: BTreeMap<String, Preset>,
     picture: Option<Arc<Picture>>,
     picture_file: String,
     center: [f64; 2],
     made: Option<Arc<Made>>,
+    /// The job that `made` came from.
+    made_job: u64,
     original: Option<TextureHandle>,
     /// What the line over the map compares with: the map without dithering, or else the original.
     before_undithered: bool,
@@ -177,8 +183,6 @@ struct App {
     section: usize,
     /// The section that was counted last, and what it needs.
     section_parts: Option<(usize, Vec<Part>)>,
-    /// The build changed, so the finished sections are gone. Shows until a section is ticked again.
-    sections_cleared: bool,
     preview_zoom: f32,
     logo: TextureHandle,
     title: TextureHandle,
@@ -233,7 +237,7 @@ impl App {
         let blank = ctx.load_texture("icons", ColorImage::filled([1, 1], Color32::TRANSPARENT), TextureOptions::NEAREST);
         let preset = if state.choices.is_empty() { "Everything".into() } else { String::new() };
         let mut app = Self {
-            stored: state.to_json(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, sections_cleared: false, preview_zoom: 1.0,
+            stored: state.to_json(), stored_presets: state.presets.clone(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, made_job: 0, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, preview_zoom: 1.0,
             logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), papers: [drawing(&ctx, PAPER, 26), drawing(&ctx, STONE, 41), drawing(&ctx, PLANKS, 41)], split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
             preset, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
         };
@@ -317,13 +321,14 @@ impl App {
     }
 
     fn open_picture(&mut self, ctx: &Context, name: &str, bytes: Vec<u8>) {
+        let opened = crop_key(name, &bytes);
         match Picture::open(name, bytes) {
             Ok(p) => {
                 self.picture = Some(Arc::new(p));
                 self.undithered_for = None;
                 self.picture_file = name.into();
-                self.center = [0.5; 2];
-                self.state.settings.zoom = 1.0;
+                // The same picture keeps its crop.
+                if self.state.crop.0 == opened { self.center = self.state.crop.1; } else { (self.center, self.state.settings.zoom) = ([0.5; 2], 1.0); }
                 self.tab = TABS[0];
                 self.changed(ctx);
             }
@@ -470,7 +475,7 @@ impl App {
         match done {
             Done::Built(id, _) if id != self.last_job => {} // older settings finished late
             Done::Built(_, Err(e)) => { self.clear_result(); self.status.clear(); self.error = e; }
-            Done::Built(_, Ok(made)) => {
+            Done::Built(id, Ok(made)) => {
                 self.preview = map_tiles(ctx, &made.colors, made.width);
                 self.progress = None;
                 self.section_parts = None;
@@ -478,13 +483,9 @@ impl App {
                     Some(b) => format!("Ready. {} wide, {} high, {} long, with the extra north row.", b.size[0], b.size[1], b.size[2]),
                     None => "Ready. These colors can only be saved as a map file.".into(),
                 };
-                if !self.state.finished.is_empty() && made.build.as_ref().is_some_and(|b| fingerprint(b) != self.state.finished_build) {
-                    self.state.finished.clear();
-                    self.sections_cleared = true;
-                    self.status = format!("{} {CLEARED}", self.status);
-                }
+                if self.sections_hidden(&made) { self.status = format!("{} {HIDDEN}", self.status); }
                 if let Scope::Map(i) = self.scope && i >= made.parts.maps.len() { self.scope = Scope::Whole; }
-                self.made = Some(made);
+                (self.made, self.made_job) = (Some(made), id);
             }
             Done::Saved(Ok(s)) => { self.status = s; self.saved = Some((self.saving, Instant::now())); }
             Done::Compared(id, all) => if id == self.last_job { self.compared = all.iter().map(|m| map_texture(ctx, &m.colors, m.width, [0, 0, m.width, m.height])).collect(); }
@@ -749,8 +750,11 @@ impl App {
         }
     }
 
+    /// The map, unless the settings have changed since it was made.
+    fn up_to_date(&self) -> Option<Arc<Made>> { self.made.clone().filter(|_| self.made_job == self.last_job) }
+
     fn save_buttons(&mut self, ui: &mut Ui) {
-        let made = self.made.clone().filter(|_| self.build_at.is_none() && self.status != "Working…");
+        let made = self.up_to_date();
         let blocks = made.as_ref().is_some_and(|m| m.build.is_some());
         let button = |ui: &mut Ui, on: bool, text: &'static str| ui.add_enabled_ui(on, |ui| ui.add_sized([ui.available_width(), 32.0], Button::new(self.save_label(text)))).inner.blocky().clicked();
         let mut wanted = None;
@@ -957,6 +961,9 @@ impl App {
 
     // ---- Sections ----
 
+    /// The finished sections belong to another build. They are kept, in case it comes back.
+    fn sections_hidden(&self, made: &Made) -> bool { made.build.is_some() && !self.state.finished.is_empty() && made.print != self.state.finished_build }
+
     /// The whole map with the finished sections covered, and the chosen section block by block.
     fn sections(&mut self, ui: &mut Ui) {
         let Some(made) = self.made.clone() else { return };
@@ -964,6 +971,8 @@ impl App {
         let (across, down) = (made.width / SECTION, made.height / SECTION);
         let count = across * down;
         if self.section >= count { self.section = 0; }
+        let hidden = self.sections_hidden(&made);
+        let mut done = if hidden { BTreeSet::new() } else { self.state.finished.clone() };
         ui.heading("Build one section at a time");
         ui.label("A section is 16 × 16 blocks, the size of a chunk, seen from above. Click the map to choose one. These ticks are separate from the ones in the materials list.");
         ui.horizontal_wrapped(|ui| {
@@ -973,18 +982,17 @@ impl App {
             ui.label("Row");
             ui.add(DragValue::new(&mut row).range(1..=down));
             self.section = (row - 1) * across + column - 1;
-            let mut finished = self.state.finished.contains(&self.section);
+            let mut finished = done.contains(&self.section);
             if ui.checkbox(&mut finished, "Finished").changed() {
-                if finished { self.state.finished.insert(self.section); } else { self.state.finished.remove(&self.section); }
-                self.state.finished_build = fingerprint(build);
-                self.sections_cleared = false;
+                if finished { done.insert(self.section); } else { done.remove(&self.section); }
+                (self.state.finished, self.state.finished_build) = (done.clone(), made.print);
             }
-            let next = (1..=count).map(|i| (self.section + i) % count).find(|s| !self.state.finished.contains(s));
+            let next = (1..=count).map(|i| (self.section + i) % count).find(|s| !done.contains(s));
             if ui.add_enabled(next.is_some(), Button::new("Next unfinished")).blocky().clicked() { self.section = next.unwrap_or(0); }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} of {} sections finished.", thousands(self.state.finished.len() as u64), thousands(count as u64)));
-            if self.sections_cleared { ui.label(RichText::new(CLEARED).color(ui.visuals().error_fg_color).strong()); }
+            ui.label(format!("{} of {} sections finished.", thousands(done.len() as u64), thousands(count as u64)));
+            if hidden { ui.label(RichText::new(HIDDEN).color(ui.visuals().error_fg_color).strong()); }
         });
         let (column, row) = (self.section % across, self.section / across);
         let [x0, y0, z0] = guide(self.state.place, made.width / MAP, made.height / MAP, build.size[1] as i32).spots[0].file;
@@ -1007,7 +1015,7 @@ impl App {
             let area = |s: usize| Rect::from_min_size(map.min + vec2((s % across) as f32, (s / across) as f32) * cell, Vec2::splat(cell));
             empty_background(ui, map);
             paint_map(ui, &self.preview, map.min, width / made.width as f32, Color32::WHITE);
-            for s in &self.state.finished { ui.painter().rect_filled(area(*s), 0.0, Color32::from_rgba_unmultiplied(0x2f, 0x9e, 0x6b, 0xcc)); }
+            for s in &done { ui.painter().rect_filled(area(*s), 0.0, Color32::from_rgba_unmultiplied(0x2f, 0x9e, 0x6b, 0xcc)); }
             ui.painter().rect_stroke(area(self.section), 0.0, Stroke::new(4.0_f32, Color32::BLACK), StrokeKind::Outside);
             ui.painter().rect_stroke(area(self.section), 0.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Outside);
             click.on_hover_cursor(CursorIcon::PointingHand);
@@ -1184,10 +1192,15 @@ impl App {
     }
 
     fn remember(&mut self) {
-        let now = self.state.to_json();
-        if now == self.stored { return; }
-        if let Some(d) = data_folder() { let _ = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join("settings.json"), &now)); }
-        self.stored = now;
+        if let Some(p) = &self.picture { self.state.crop = (crop_key(&self.picture_file, &p.file), self.center); }
+        if self.state.to_json() == self.stored { return; }
+        if let Some(d) = data_folder() {
+            let file = d.join("settings.json");
+            if let Ok(stored) = std::fs::read_to_string(&file) { self.state.presets = merge_presets(&self.stored_presets, &self.state.presets, &stored); }
+            if self.preset.strip_prefix("own:").is_some_and(|n| !self.state.presets.contains_key(n)) { self.preset.clear(); } // deleted in another window
+            let _ = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(file, self.state.to_json()));
+        }
+        (self.stored, self.stored_presets) = (self.state.to_json(), self.state.presets.clone());
     }
 }
 

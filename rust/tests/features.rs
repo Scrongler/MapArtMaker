@@ -1,5 +1,5 @@
 //! The parts that have no fingerprint from the original app. Same checks as test/build.test.ts.
-use map_art_generator::{build::*, data::*, quantize::*};
+use map_art_generator::{build::*, data::*, export::litematic, quantize::*};
 use std::collections::BTreeSet;
 
 fn build(columns: usize, stair: Stair, under_all: bool) -> Build {
@@ -64,4 +64,11 @@ fn chests_count_whole_slots_and_only_tall_builds_get_a_warning() {
     assert_eq!(height_note(1, Stair::Off), ("This build is 1 block high.".into(), false));
     assert!(!height_note(100, Stair::Classic).1);
     assert!(height_note(101, Stair::Classic).0.contains("valley") && !height_note(101, Stair::Valley).0.contains("valley"));
+}
+
+#[test]
+fn rare_letters_in_a_name_are_written_the_way_java_reads_them() {
+    let file = litematic(&build(1, Stair::Off, false), 1, "aé𝒜", 0).unwrap();
+    let want = [0, 9, 0x61, 0xc3, 0xa9, 0xed, 0xa0, 0xb5, 0xed, 0xb2, 0x9c]; // the JavaScript test has the same bytes
+    assert!(file.windows(want.len()).any(|part| part == want));
 }

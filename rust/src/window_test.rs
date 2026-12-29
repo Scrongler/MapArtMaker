@@ -261,7 +261,7 @@ fn everything_in_the_window_works() {
     assert!(LIGHTS[r.app.light]["name"] == "Night" && r.app.last_job == job && r.app.build_at.is_none());
     r.app.light = 0;
 
-    // Finished sections: ticked, passed over, kept apart from the collected blocks, and cleared by a build that changes.
+    // Finished sections: ticked, passed over, kept apart from the collected blocks, and hidden while the build is another one.
     let collected = r.app.state.ticked.clone();
     r.click("Finished");
     r.click("Next unfinished");
@@ -274,10 +274,49 @@ fn everything_in_the_window_works() {
     r.app.state.settings.sliders[0] = 60;
     r.app.changed(&ctx);
     r.ready();
-    assert!(r.app.state.finished.is_empty() && r.app.status.contains(CLEARED) && r.frame(vec![]).iter().any(|(t, _)| t == CLEARED));
+    let says = |r: &mut Robot, words: &str| r.frame(vec![]).iter().any(|(t, _)| t == words);
+    assert!(r.app.status.contains(HIDDEN) && says(&mut r, HIDDEN) && says(&mut r, "0 of 64 sections finished."));
     r.app.state.settings.sliders[0] = 0;
     r.app.changed(&ctx);
     r.ready();
+    assert!(!says(&mut r, HIDDEN) && says(&mut r, "2 of 64 sections finished."));
+    r.app.state.settings.sliders[0] = 60;
+    r.app.changed(&ctx);
+    r.ready();
+    r.click("Finished"); // a new list for this build
+    assert!(r.app.state.finished == [1].into() && says(&mut r, "1 of 64 sections finished."));
+    r.app.state.settings.sliders[0] = 0;
+    r.app.changed(&ctx);
+    r.ready();
+
+    // The same picture keeps its crop, also after a restart. Another one starts fresh.
+    (r.app.state.settings.zoom, r.app.center) = (2.0, [0.4, 0.6]);
+    r.app.changed(&ctx);
+    r.ready();
+    let crop = (r.app.center, 2.0);
+    let mut again = Robot::new();
+    for (name, want) in [("cat.png", crop), ("cat2.png", ([0.5; 2], 1.0))] {
+        if name == "cat2.png" { std::fs::copy(file("cat.png"), file(name)).unwrap(); }
+        again.app.open_path(&ctx, &file(name));
+        assert_eq!((again.app.center, again.app.state.settings.zoom), want);
+    }
+
+    // A preset saved in another window stays.
+    again.app.state.presets.insert("Theirs".into(), Preset::default());
+    drop(again);
+    r.app.state.presets.insert("Ours".into(), Preset::default());
+    r.frame(vec![]);
+    assert!(["Mine", "Ours", "Theirs"].iter().all(|n| r.app.state.presets.contains_key(*n)));
+
+    // While a map is being rebuilt the old one cannot be saved, whatever the status line says meanwhile.
+    assert!(r.app.up_to_date().is_some());
+    r.app.changed(&ctx);
+    r.app.build_at = None; // as if the build had started and takes long
+    r.click("Copy");
+    assert!(r.app.status.starts_with("Copied") && r.app.up_to_date().is_none());
+    r.app.changed(&ctx);
+    r.ready();
+    assert!(r.app.up_to_date().is_some());
 
     // A small window shows one part at a time; a new picture brings its own part back.
     r.width = 500.0;

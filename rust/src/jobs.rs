@@ -28,6 +28,8 @@ pub struct Made {
     pub colors: Vec<u8>,
     /// Missing when the colors cannot be made with blocks.
     pub build: Option<Build>,
+    /// The fingerprint of the build.
+    pub print: u32,
     pub tops: Vec<Top>,
     pub parts: Parts,
     data_version: i32,
@@ -49,7 +51,7 @@ pub fn compare(job: &Job, styles: &[(Dither, Match)]) -> Result<Vec<Made>, Strin
 
 fn make(job: &Job, img: &Pixels, options: BuildOptions) -> Result<Made, String> {
     let blocks = resolve_choices(job.version, &job.choices, &job.banned);
-    let mut made = Made { width: img.width, height: img.height, colors: vec![], build: None, tops: vec![], parts: Parts::default(), data_version: job.version.data_version };
+    let mut made = Made { width: img.width, height: img.height, colors: vec![], build: None, print: 0, tops: vec![], parts: Parts::default(), data_version: job.version.data_version };
     if options.stair == Stair::Full {
         let colors: Vec<u8> = (0..COLORS).filter(|c| *c == WATER || blocks[*c].is_some()).map(|c| c as u8).collect();
         made.colors = file_only_colors(img, &colors, options);
@@ -60,6 +62,7 @@ fn make(job: &Job, img: &Pixels, options: BuildOptions) -> Result<Made, String> 
     made.tops = top_blocks(&build);
     made.colors = map_colors(&build, &made.tops);
     made.parts = parts_lists(&build);
+    made.print = fingerprint(&build);
     made.build = Some(build);
     Ok(made)
 }

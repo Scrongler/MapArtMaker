@@ -168,6 +168,8 @@ pub struct State {
     /// Where to build: X, Z and the height of the lowest block.
     pub place: [i32; 3],
     pub presets: BTreeMap<String, Preset>,
+    /// The last picture, as its name and size, and the middle of its crop.
+    pub crop: (String, [f64; 2]),
     /// "light dark" follows the computer.
     pub theme: String,
     /// Keys from `ACCENTS` and `BACKGROUNDS`.
@@ -176,8 +178,20 @@ pub struct State {
 }
 impl Default for State {
     fn default() -> Self {
-        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), theme: "light dark".into(), accent: ACCENTS[0].0, background: BACKGROUNDS[0].0 }
+        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), crop: (String::new(), [0.5; 2]), theme: "light dark".into(), accent: ACCENTS[0].0, background: BACKGROUNDS[0].0 }
     }
+}
+
+fn read_presets(v: &Value) -> Option<BTreeMap<String, Preset>> {
+    Some(v["presets"].as_object()?.iter().filter_map(|(n, p)| Some((n.clone(), Preset::read(p)?))).collect())
+}
+/// Brings the presets changed in this window (`before` to `mine`) into the stored settings, which another window may have changed too.
+pub fn merge_presets(before: &BTreeMap<String, Preset>, mine: &BTreeMap<String, Preset>, stored: &str) -> BTreeMap<String, Preset> {
+    let Some(mut out) = serde_json::from_str(stored).ok().and_then(|v| read_presets(&v)) else { return mine.clone() };
+    for name in before.keys().chain(mine.keys()).filter(|n| before.get(*n) != mine.get(*n)) {
+        match mine.get(name) { Some(p) => out.insert(name.clone(), p.clone()), None => out.remove(name) };
+    }
+    out
 }
 
 const APP: &str = "map-art-generator";
@@ -204,6 +218,7 @@ impl State {
     pub fn to_json(&self) -> String {
         let mut v = self.shared();
         v["presets"] = self.presets.iter().map(|(n, p)| (n.clone(), p.to_json())).collect::<Map<_, _>>().into();
+        v["crop"] = json!({ "picture": self.crop.0, "x": self.crop.1[0], "y": self.crop.1[1] });
         v["theme"] = self.theme.clone().into();
         (v["accent"], v["background"]) = (self.accent.into(), self.background.into());
         v.to_string()
@@ -212,7 +227,8 @@ impl State {
         let mut s = Self::default();
         let v: Value = serde_json::from_str(text).unwrap_or_default();
         s.read_shared(&v);
-        s.presets = v["presets"].as_object().into_iter().flatten().filter_map(|(n, p)| Some((n.clone(), Preset::read(p)?))).collect();
+        s.presets = read_presets(&v).unwrap_or_default();
+        if let (Some(name), Some(x), Some(y)) = (v["crop"]["picture"].as_str(), v["crop"]["x"].as_f64(), v["crop"]["y"].as_f64()) { s.crop = (name.into(), [x, y]); }
         if let Some(t) = v["theme"].as_str().filter(|t| ["light dark", "light", "dark"].contains(t)) { s.theme = t.into(); }
         if let Some(a) = ACCENTS.iter().find(|a| v["accent"] == a.0) { s.accent = a.0; }
         if let Some(b) = BACKGROUNDS.iter().find(|b| v["background"] == b.0) { s.background = b.0; }
@@ -262,6 +278,7 @@ mod tests {
         let mut s = changed();
         s.theme = "dark".into();
         (s.accent, s.background) = ("gold", "planks");
+        s.crop = ("cat.png 3".into(), [0.3, 0.7]);
         s.presets.insert("Mine".into(), Preset { choices: s.choices.clone(), banned: s.banned.clone(), support: "granite".into() });
         assert_eq!(State::from_json(&s.to_json()), s);
         assert_eq!(State::from_json(r#"{ "accent": "pink", "background": 3 }"#), State::default());
@@ -273,6 +290,16 @@ mod tests {
         let opened = fresh.open_project(&text).unwrap();
         assert_eq!((opened.picture_name.as_str(), opened.picture, opened.center), ("cat.png", vec![1, 2, 3], [0.25, 0.75]));
         assert_eq!(fresh, changed());
+    }
+
+    #[test]
+    fn presets_from_two_windows_are_both_kept() {
+        let all = |list: &[(&str, &str)]| -> BTreeMap<String, Preset> { list.iter().map(|(n, s)| (n.to_string(), Preset { support: s.to_string(), ..Preset::default() })).collect() };
+        // Here: b changed, c deleted, d new. In the other window: a deleted, e new.
+        let (before, mine) = (all(&[("a", "1"), ("b", "1"), ("c", "1")]), all(&[("a", "1"), ("b", "2"), ("d", "1")]));
+        let stored = State { presets: all(&[("b", "1"), ("c", "1"), ("e", "1")]), ..State::default() }.to_json();
+        assert_eq!(merge_presets(&before, &mine, &stored), all(&[("b", "2"), ("d", "1"), ("e", "1")]));
+        assert_eq!(merge_presets(&before, &mine, "damaged"), mine);
     }
 
     /// The text is what the website writes. Reading and writing it both ways means a preset opens in either version.

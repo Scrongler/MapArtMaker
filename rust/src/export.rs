@@ -10,8 +10,18 @@ struct Nbt(Vec<u8>);
 impl Nbt {
     fn raw_int(&mut self, v: i32) { self.0.extend(v.to_be_bytes()); }
     fn raw_string(&mut self, s: &str) {
-        self.0.extend((s.len() as u16).to_be_bytes());
-        self.0.extend(s.as_bytes());
+        // Java's own kind of UTF-8: rare letters are written as two halves of 3 bytes each, not as 4 bytes.
+        let mut bytes = vec![];
+        for c in s.encode_utf16() {
+            let last = 0x80 | (c & 63) as u8;
+            match c {
+                1..0x80 => bytes.push(c as u8),
+                0..0x800 => bytes.extend([0xc0 | (c >> 6) as u8, last]),
+                _ => bytes.extend([0xe0 | (c >> 12) as u8, 0x80 | (c >> 6 & 63) as u8, last]),
+            }
+        }
+        self.0.extend((bytes.len() as u16).to_be_bytes());
+        self.0.extend(bytes);
     }
     fn head(&mut self, kind: u8, name: &str) { self.0.push(kind); self.raw_string(name); }
     fn byte(&mut self, name: &str, v: u8) { self.head(1, name); self.0.push(v); }
