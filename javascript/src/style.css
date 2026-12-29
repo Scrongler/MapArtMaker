@@ -71,7 +71,9 @@ main > :is(.list, .guide) { grid-column: 2; }
 .wide { overflow-x: auto; max-height: 60vh; }
 .warning { color: light-dark(#9a2412, #ffb4a3); font-weight: 600; }
 #progress-box { position: sticky; top: 0; z-index: 1; padding-block: 8px; background: var(--panel); } /* stays in sight while the list scrolls */
-#progress { image-rendering: pixelated; }
+#progress, #swap-map { image-rendering: pixelated; }
+#swap-box select { max-width: 220px; }
+.list td input { width: 76px; min-height: 26px !important; padding: 1px 6px !important; text-align: right; }
 .list .wide { max-height: none; }
 
 select, button, .button, input:not([type="checkbox"], [type="radio"], [type="range"]) {
@@ -105,7 +107,8 @@ input[type="range"] { width: 130px; accent-color: var(--accent); }
 .color .none, .color .banned::after { background: linear-gradient(to bottom right, transparent 45%, light-dark(#c2321d, #f0806c) 45% 55%, transparent 55%), var(--raised); }
 .color .banned { cursor: not-allowed; }
 .color .banned::after { content: ""; position: absolute; inset: 0; opacity: 0.8; }
-#banned { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.chips:empty { display: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 
 .pick { position: relative; display: grid; justify-items: center; padding: 8px; border: 2px dashed var(--accent); border-radius: 4px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
 .pick:hover, .dropping .pick { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
@@ -124,6 +127,7 @@ figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font
 figcaption .note, #hover { font-weight: 400; }
 #split-hint { margin-left: auto; }
 figcaption button { width: 34px; padding: 0 0 3px; font-size: 18px; line-height: 1; }
+#view.painting { cursor: crosshair; }
 #view { container-type: inline-size; --tall: max(60vh, 100vh - 270px); overflow: auto; max-height: calc(var(--tall) + 2px); border: 10px solid var(--frame); border-radius: 3px; box-shadow: 0 0 0 1px var(--frame-edge), 0 4px 14px #0004; background: var(--bg); cursor: grab; touch-action: none; }
 /* At zoom 1 the whole map fits the view, however wide or low the window is. */
 #wall { width: max-content; min-width: 100%; }

@@ -1,5 +1,5 @@
 import { fileOnlyColors, fingerprint, makeBuild, MAP, mapColors, mapPart, partsLists, type Build, type BuildOptions, type Part } from './build.ts';
-import { COLORS, dataVersion, resolveChoices, resolveSupport, WATER, type Choices, type Version } from './data.ts';
+import { COLORS, dataVersion, resolveChanges, resolveChoices, resolveSupport, WATER, type Choices, type Spots, type Swaps, type Version } from './data.ts';
 import { litematic, mapDat, mapDatName, structureNbt } from './export.ts';
 import { adjust, type PixelImage } from './quantize.ts';
 import { zip } from './zip.ts';
@@ -11,6 +11,9 @@ export interface Job {
   choices: Choices;
   banned: string[];
   support: string;
+  swaps: Swaps;
+  /** Only for the picture in full size. */
+  spots?: Spots;
   brightness: number;
   contrast: number;
   saturation: number;
@@ -48,7 +51,7 @@ function run(job: Job): Result {
     return { width, height, colors: fileOnlyColors(image, colors, { ...options, maxSteps: 0 }), parts: { whole: [], maps: [] } };
   }
   const support = resolveSupport(version, job.support, job.banned);
-  const build = makeBuild(image, blocks.filter((b) => b !== undefined), support, options);
+  const build = makeBuild(image, blocks.filter((b) => b !== undefined), support, options, resolveChanges(version, job.swaps, job.spots ?? new Map(), job.banned));
   return { width, height, colors: mapColors(build), build, print: fingerprint(build), parts: partsLists(build) };
 }
 

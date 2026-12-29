@@ -17,6 +17,8 @@
         <p>Your picture stays on this computer.</p>
       </div>
       <div class="bar">
+        <button type="button" id="undo" title="Ctrl+Z" disabled>Undo</button>
+        <button type="button" id="redo" title="Ctrl+Y" disabled>Redo</button>
         <button type="button" id="project-save" disabled>Save project</button>
         <label class="button">Open project <input id="project-open" type="file" accept=".json,application/json" /></label>
         <label>Theme <select id="theme"><option value="light dark">Like the computer</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
@@ -63,7 +65,7 @@
           <button>Add</button>
         </form>
         <datalist id="block-names"></datalist>
-        <ul id="banned" aria-label="Blocks never used"></ul>
+        <ul id="banned" class="chips" aria-label="Blocks never used"></ul>
       </section>
 
       <section class="pictures" aria-label="Pictures">
@@ -82,12 +84,18 @@
           <figcaption>In-game map
             <button type="button" id="zoom-out" aria-label="Make preview smaller">−</button>
             <button type="button" id="zoom-in" aria-label="Make preview bigger">+</button>
+            <label class="note"><input id="paint-on" type="checkbox" autocomplete="off" /> Paint</label>
             <span id="hover"></span>
             <label class="note">Before <select id="before-what" autocomplete="off"><option value="original">Original</option><option value="none">No dithering</option></select></label>
             <label class="note">Light <select id="light" autocomplete="off"></select></label>
             <span id="split-hint" class="note">Drag the white line to compare</span>
           </figcaption>
           <p id="light-note" class="note" hidden></p>
+          <div id="paint-bar" class="bar" hidden>
+            <label>Paint with <select id="paint-block" autocomplete="off"></select></label>
+            <button type="button" id="paint-clear" disabled>Remove all paint</button>
+            <span class="note">Click or drag on the map. Hold Alt and click to take the block under the pointer.</span>
+          </div>
           <div id="view" tabindex="0" role="group" aria-label="Map preview, scroll or drag to move">
             <div id="wall">
               <div id="sheet">
@@ -192,6 +200,17 @@
           <button type="button" id="parts-untick" disabled>Untick all</button>
         </div>
         <p id="total" class="note">Appears when a picture is loaded.</p>
+        <details id="swap-box" hidden>
+          <summary>Swap a block</summary>
+          <div class="bar">
+            <label>Replace <select id="swap-from" autocomplete="off"></select></label>
+            <label>with <select id="swap-to" autocomplete="off"></select></label>
+            <button type="button" id="swap-go">Swap</button>
+          </div>
+          <p id="swap-note" class="note"></p>
+          <canvas id="swap-map" role="img" aria-label="The map after this swap"></canvas>
+        </details>
+        <ul id="swaps" class="chips" aria-label="Swapped blocks"></ul>
         <figure id="progress-box" hidden>
           <figcaption>Progress <span class="note">Tick a block to fill in its spots.</span></figcaption>
           <canvas id="progress" role="img" aria-label="The whole map with only the ticked blocks filled in"></canvas>
@@ -199,7 +218,7 @@
         <div class="wide">
         <table>
           <thead>
-            <tr id="parts-head"><th scope="col"><button type="button" data-sort="name">Block</button></th><th scope="col" aria-sort="descending"><button type="button" data-sort="count">Amount</button></th><th scope="col"><button type="button" data-sort="stacks">Stacks</button></th><th scope="col">Shulkers</th><th scope="col" title="Chests, and double chests in brackets">Chests (double)</th></tr>
+            <tr id="parts-head"><th scope="col"><button type="button" data-sort="name">Block</button></th><th scope="col" aria-sort="descending"><button type="button" data-sort="count">Amount</button></th><th scope="col"><button type="button" data-sort="stacks">Stacks</button></th><th scope="col">Shulkers</th><th scope="col" title="Chests, and double chests in brackets">Chests (double)</th><th scope="col" title="How many you already have">Have</th><th scope="col">Missing</th></tr>
           </thead>
           <tbody id="parts"></tbody>
         </table>

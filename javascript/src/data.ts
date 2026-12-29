@@ -110,6 +110,43 @@ function only(v: Version, keep: (b: Block) => boolean): Choices {
   return Object.fromEntries(Array.from({ length: COLORS }, (_, c) => [c, palette[c]?.id ?? null]));
 }
 
+/** Every place of a block gets another one: block ID to block ID. */
+export type Swaps = Record<string, string>;
+/** Blocks the user painted: the pixel, counted row by row, and the block ID. */
+export type Spots = ReadonlyMap<number, string>;
+
+/** Swaps what is on the map now, so blocks that were swapped before go along. */
+export function addSwap(swaps: Swaps, from: string, to: string): Swaps {
+  const all = Object.entries(swaps).map(([a, b]) => [a, b === from ? to : b]);
+  if (!(from in swaps)) all.push([from, to]);
+  return Object.fromEntries(all.filter(([a, b]) => a !== b));
+}
+
+/** The blocks behind the user's changes. The ones this version does not have, or that are never to be used, change nothing. */
+export function resolveChanges(v: Version, swaps: Swaps, spots: Spots, banned: string[]) {
+  const usable = new Map(blocksOf(v).filter((b) => !banned.includes(b.id)).map((b) => [b.id, b]));
+  const find = <K>(all: Iterable<readonly [K, string]>) => new Map([...all].flatMap(([k, id]) => { const b = usable.get(id); return b ? [[k, b] as const] : []; }));
+  return { swap: find(Object.entries(swaps)), paint: find(spots) };
+}
+
+/** Painted spots as they are stored: block ID to pixels. */
+export const packSpots = (spots: Spots) => {
+  const out: Record<string, number[]> = {};
+  for (const [i, id] of spots) (out[id] ??= []).push(i);
+  return out;
+};
+export const readSpots = (stored: unknown): Spots =>
+  new Map(Object.entries(stored ?? {}).flatMap(([id, all]) => (Array.isArray(all) ? all.filter((i) => Number.isInteger(i) && i >= 0).map((i) => [i, id] as const) : [])));
+
+/** Blocks to swap this one for, the closest map color first. */
+export function closest(v: Version, id: string, banned: string[]): Block[] {
+  const all = blocksOf(v), from = all.find((b) => b.id === id);
+  if (!from) return [];
+  const want = rgbOf(from.color * 4 + 2);
+  const far = (b: Block) => rgbOf(b.color * 4 + 2).reduce((sum, c, i) => sum + (c - want[i]) ** 2, 0);
+  return all.filter((b) => b !== from && !banned.includes(b.id)).sort((a, b) => far(a) - far(b));
+}
+
 export const nameOf = (id: string) => id.split('_').map((w) => w[0].toUpperCase() + w.slice(1)).join(' ');
 
 /** Brings the presets changed in this window (`before` to `mine`) into the stored ones, which another window may have changed too. */

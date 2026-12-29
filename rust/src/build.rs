@@ -1,7 +1,7 @@
 //! Turns picked colors into blocks, and blocks back into a map. Same rules as ../../javascript/src/build.ts and guide.ts.
 use crate::data::{Block, WORLD_HEIGHT};
 use crate::quantize::{quantize, Dither, Match, Picked, Pixels, QuantizeOptions, Stair};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAP: usize = 128;
 
@@ -72,20 +72,42 @@ fn heights(Picked { pick, shade }: &Picked, width: usize, rows: usize, stair: St
     y
 }
 
+/// What the user changed by hand: blocks to put in place of others (by ID), and painted spots, which come last.
+#[derive(Default)]
+pub struct Changes<'a> {
+    pub swap: BTreeMap<&'a str, &'a Block>,
+    pub paint: BTreeMap<usize, &'a Block>,
+}
+
 /// Pixels less than half opaque stay empty. `support` is also used for the north row.
 pub fn make_build(img: &Pixels, choices: &[&Block], support: &Block, o: BuildOptions) -> Result<Build, String> {
+    make_changed_build(img, choices, support, o, &Changes::default())
+}
+
+pub fn make_changed_build(img: &Pixels, choices: &[&Block], support: &Block, o: BuildOptions, changes: &Changes) -> Result<Build, String> {
     if choices.is_empty() { return Err("Turn on at least one block.".into()); }
     let (width, height) = (img.width, img.height);
-    let may_need_support = o.under_all || choices.iter().any(|b| b.kind == 2);
+    let may_need_support = o.under_all || choices.iter().chain(changes.swap.values()).chain(changes.paint.values()).any(|b| b.kind == 2);
     let max_steps = (o.max_height.min(WORLD_HEIGHT) - 1 - may_need_support as i32).max(0);
     let colors: Vec<u8> = choices.iter().map(|b| b.color).collect();
-    let picked = quantize(img, &colors, o.quantize(max_steps));
+    let mut picked = quantize(img, &colors, o.quantize(max_steps));
     if picked.pick.iter().all(|p| *p < 0) {
         return Err("This picture is completely transparent. Choose a fill color or another picture.".into());
     }
-    let y = heights(&picked, width, height, o.stair);
     let support_index = choices.len();
-    let needs_support = |p: usize| o.under_all || choices.get(p).is_some_and(|b| b.kind == 2);
+    let mut palette: Vec<&Block> = choices.iter().copied().chain([support]).collect();
+    fn index_of<'a>(palette: &mut Vec<&'a Block>, b: &'a Block) -> i16 {
+        palette.iter().position(|p| p.id == b.id).unwrap_or_else(|| { palette.push(b); palette.len() - 1 }) as i16
+    }
+    // Only the block changes, never the shade, so the heights stay as they are. Empty spots stay empty.
+    let swapped: Vec<i16> = choices.iter().enumerate().map(|(i, b)| match changes.swap.get(b.id.as_str()) { Some(&to) => index_of(&mut palette, to), None => i as i16 }).collect();
+    if !changes.swap.is_empty() { for p in picked.pick.iter_mut().filter(|p| **p >= 0) { *p = swapped[*p as usize]; } }
+    for (&i, &b) in &changes.paint {
+        if picked.pick.get(i).is_some_and(|p| *p >= 0) { picked.pick[i] = index_of(&mut palette, b); }
+    }
+
+    let y = heights(&picked, width, height, o.stair);
+    let needs_support = |p: usize| o.under_all || palette.get(p).is_some_and(|b| b.kind == 2);
     let raised = o.under_all || picked.pick.iter().any(|p| *p >= 0 && needs_support(*p as usize));
     let mut blocks = Vec::with_capacity(y.len() * if raised { 2 } else { 1 });
     let mut top = 0;
@@ -102,7 +124,7 @@ pub fn make_build(img: &Pixels, choices: &[&Block], support: &Block, o: BuildOpt
         }
     }
     blocks.shrink_to_fit();
-    let palette = choices.iter().copied().chain([support]).cloned().collect();
+    let palette = palette.into_iter().cloned().collect();
     Ok(Build { size: [width, top as usize + 1, height + 1], palette, blocks })
 }
 
@@ -199,6 +221,23 @@ pub fn section_parts(build: &Build, section: usize) -> Vec<Part> {
         if row * (build.size[0] / SECTION) + b.x as usize / SECTION == section { counts[b.block as usize] += 1; }
     }
     to_parts(build, &counts)
+}
+
+/// For each section: is it the same in both builds?
+pub fn same_sections(a: &Build, b: &Build) -> Vec<bool> {
+    let across = a.size[0] / SECTION;
+    let prints = |build: &Build| {
+        let mut out = vec![0x811c_9dc5u32; across * ((build.size[2] - 1) / SECTION)];
+        for p in &build.blocks {
+            let s = (p.z as usize).saturating_sub(1) / SECTION * across + p.x as usize / SECTION;
+            let id = build.palette[p.block as usize].id.bytes().map(u32::from);
+            let Some(out) = out.get_mut(s) else { continue };
+            *out = [p.x, p.y, p.z].map(u32::from).into_iter().chain(id).fold(*out, |hash, n| (hash ^ n).wrapping_mul(0x0100_0193));
+        }
+        out
+    };
+    let now = prints(b);
+    prints(a).iter().enumerate().map(|(i, n)| a.size[0] == b.size[0] && now.get(i) == Some(n)).collect()
 }
 
 /// A number that tells builds apart (FNV-1a), the same in both apps.

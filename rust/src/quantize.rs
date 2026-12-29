@@ -2,6 +2,7 @@
 use crate::data::rgb_of;
 use std::sync::LazyLock;
 
+#[derive(Clone)]
 pub struct Pixels {
     pub width: usize,
     pub height: usize,
@@ -80,7 +81,7 @@ fn ordered(d: Dither, x: usize, z: usize) -> Option<f64> {
 
 pub struct Picked {
     /// Index into the colors, or -1 where the pixel is empty.
-    pub pick: Vec<i8>,
+    pub pick: Vec<i16>,
     /// 0-3.
     pub shade: Vec<u8>,
 }
@@ -94,7 +95,7 @@ pub fn quantize(img: &Pixels, colors: &[u8], o: QuantizeOptions) -> Picked {
     let kernel = diffusion(o.dither);
     // Errors reach at most two rows down, so three rows are enough.
     let mut error = vec![0f32; if kernel.is_empty() { 0 } else { width * 3 * 3 }];
-    let mut pick = vec![-1i8; width * height];
+    let mut pick = vec![-1i16; width * height];
     let mut shade = vec![0u8; width * height];
     // Per column. Valley: steps in the current climb (+) or descent (-). Classic: current, lowest and highest level.
     let (mut run, mut low, mut high) = (vec![0i32; width], vec![0i32; width], vec![0i32; width]);
@@ -134,7 +135,7 @@ pub fn quantize(img: &Pixels, colors: &[u8], o: QuantizeOptions) -> Picked {
                     if distance < min { (min, best, best_shade) = (distance, i, s); }
                 }
             }
-            pick[p] = best as i8;
+            pick[p] = best as i16;
             shade[p] = best_shade;
 
             if !gap_north {

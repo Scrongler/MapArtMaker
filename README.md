@@ -25,6 +25,10 @@ Nothing is installed. The apps are not signed, so Windows may warn you the first
 - Compares six dithering and color settings side by side, and shows live what the dither strength does.
 - Block presets, such as survival friendly and no gravity blocks. Save your own and share them as a file.
 - Lists all materials, with stacks, shulker boxes and chests. Tick a block and its spots fill in on a progress picture.
+- Paint: click or drag on the map to change single blocks. Hold Alt and click to take the block under the pointer.
+- Swap one block for another everywhere, and see the map first.
+- Undo and redo, also with Ctrl+Z and Ctrl+Y.
+- Type how many of each block you have, and the list shows what is missing.
 - Shows the build one 16 × 16 section at a time, with the blocks it needs, and remembers which sections are finished.
 - Previews the map by day, at sunset, at night, by torch light and in a glow item frame.
 - Point at a block to see how many the map needs.

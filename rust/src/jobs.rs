@@ -16,6 +16,11 @@ pub struct Job {
     pub choices: Choices,
     pub banned: Vec<String>,
     pub support: String,
+    pub swaps: Swaps,
+    /// Only for the picture in full size.
+    pub spots: Spots,
+    /// The scaled picture out of a project, used instead of scaling again when the size fits.
+    pub fixed: Option<Arc<Pixels>>,
     /// Brightness, contrast, saturation.
     pub sliders: [f64; 3],
     pub options: BuildOptions,
@@ -35,8 +40,16 @@ pub struct Made {
     data_version: i32,
 }
 
+/// The picture at the size of the map, before the sliders.
+pub fn scaled(job: &Job) -> Pixels {
+    match job.fixed.as_ref().filter(|p| (p.width, p.height) == (job.width, job.height)) {
+        Some(p) => Pixels::clone(p),
+        None => job.picture.draw(job.width, job.height, &job.framing, false),
+    }
+}
+
 fn pixels(job: &Job) -> Pixels {
-    let mut img = job.picture.draw(job.width, job.height, &job.framing, false);
+    let mut img = scaled(job);
     adjust(&mut img, job.sliders[0], job.sliders[1], job.sliders[2]);
     img
 }
@@ -58,7 +71,12 @@ fn make(job: &Job, img: &Pixels, options: BuildOptions) -> Result<Made, String> 
         return Ok(made);
     }
     let support = resolve_support(job.version, &job.support, &job.banned)?;
-    let build = make_build(img, &blocks.into_iter().flatten().collect::<Vec<_>>(), support, options)?;
+    let usable = |id: &str| job.version.blocks.iter().find(|b| b.id == id && !job.banned.contains(&b.id));
+    let changes = Changes {
+        swap: job.swaps.iter().filter_map(|(from, to)| Some((from.as_str(), usable(to)?))).collect(),
+        paint: job.spots.iter().filter_map(|(&i, id)| Some((i, usable(id)?))).collect(),
+    };
+    let build = make_changed_build(img, &blocks.into_iter().flatten().collect::<Vec<_>>(), support, options, &changes)?;
     made.tops = top_blocks(&build);
     made.colors = map_colors(&build, &made.tops);
     made.parts = parts_lists(&build);
@@ -131,7 +149,7 @@ mod tests {
         let mut job = Job {
             picture: Arc::new(Picture::open("a.png", png.into_inner()).unwrap()),
             framing: Framing { fit: Fit::Crop, zoom: 1.0, center: [0.5; 2], bars: [0; 3], fill: None },
-            width: 2 * MAP, height: MAP, version: &versions()[1], choices: Choices::new(), banned: vec![], support: "stone".into(), sliders: [0.0; 3],
+            width: 2 * MAP, height: MAP, version: &versions()[1], choices: Choices::new(), banned: vec![], support: "stone".into(), swaps: Swaps::new(), spots: Spots::new(), fixed: None, sliders: [0.0; 3],
             options: BuildOptions { stair: Stair::Valley, matching: Match::Oklab, dither: Dither::Floyd, strength: 1.0, max_height: 384, under_all: false },
         };
         let made = run(&job).unwrap();

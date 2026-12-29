@@ -318,6 +318,50 @@ fn everything_in_the_window_works() {
     r.ready();
     assert!(r.app.up_to_date().is_some());
 
+    // Painting changes one spot, and only its section loses the tick. Undo brings the build back; redo paints it again.
+    r.app.state.finished = [0, 36].into();
+    r.app.state.finished_build = r.app.made.as_ref().unwrap().print;
+    let count = |r: &Robot, id: &str| r.app.made.as_ref().unwrap().parts.whole.iter().find(|p| p.id == id).map_or(0, |p| p.count);
+    r.click("Paint");
+    r.app.paint_with = "diamond_block".into();
+    for _ in 0..3 { r.frame(vec![]); }
+    let line = r.ctx.read_response(Id::new("split")).unwrap().rect;
+    let width = line.height() * r.app.made.as_ref().unwrap().width as f32 / r.app.made.as_ref().unwrap().height as f32;
+    let left = line.center().x - width * r.app.split;
+    let spot = pos2(left + width * (70.5 / 128.0), line.top() + line.height() * (70.5 / 128.0));
+    // Press and release in one frame, as a quick tap can arrive.
+    let tap = |pressed| Event::PointerButton { pos: spot, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    r.frame(vec![Event::PointerMoved(spot)]);
+    r.frame(vec![]);
+    r.frame(vec![tap(true), tap(false)]);
+    r.frame(vec![]);
+    r.ready();
+    assert_eq!(count(&r, "diamond_block"), 1, "{:?}", r.app.state.paint);
+    assert!(r.app.state.finished == [0].into() && r.app.status.contains("1 finished section has changed"), "{:?} {}", r.app.state.finished, r.app.status);
+    let ctrl = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+    r.frame(vec![ctrl(Key::Z)]);
+    r.ready();
+    assert_eq!(count(&r, "diamond_block"), 0);
+    r.frame(vec![ctrl(Key::Y)]);
+    r.ready();
+    assert_eq!(count(&r, "diamond_block"), 1);
+    r.click("Paint");
+
+    // A swap takes the block off the map, and its button stops it.
+    let from = r.app.made.as_ref().unwrap().parts.whole.iter().find(|p| p.id != r.app.state.settings.support).unwrap().id.clone();
+    r.click("Swap a block");
+    for _ in 0..10 { r.frame(vec![]); }
+    r.app.swap_from = from.clone();
+    r.app.swap_to.clear();
+    for _ in 0..3 { r.frame(vec![]); }
+    let to = r.app.swap_to.clone();
+    r.click("Swap");
+    r.ready();
+    assert_eq!(count(&r, &from), 0);
+    r.click(&format!("{} → {} ×", name_of(&from), name_of(&to)));
+    r.ready();
+    assert!(count(&r, &from) > 0 && r.app.state.swaps.is_empty());
+
     // A small window shows one part at a time; a new picture brings its own part back.
     r.width = 500.0;
     let shows = |r: &mut Robot, words: &str| r.frame(vec![]).iter().any(|(t, _)| t == words);
@@ -338,6 +382,15 @@ fn everything_in_the_window_works() {
     r.app.state.settings.columns = 2;
     r.app.changed(&ctx);
     r.ready();
+    // A message that wraps must not push the page down frame after frame.
+    let top = |r: &mut Robot| r.frame(vec![]).iter().find(|(t, _)| t == "Compare settings").unwrap().1.top();
+    let status = std::mem::replace(&mut r.app.status, "A long message. ".repeat(40));
+    for _ in 0..10 { r.frame(vec![]); }
+    let still = top(&mut r);
+    for _ in 0..10 { r.frame(vec![]); }
+    assert_eq!(top(&mut r), still);
+    r.app.status = status;
+    for _ in 0..10 { r.frame(vec![]); }
     r.click("Whole build");
     r.click("Map row 1, column 2");
     assert!(r.app.scope == Scope::Map(1));
@@ -354,12 +407,13 @@ fn everything_in_the_window_works() {
     assert_eq!(std::fs::read(file("out.litematic")).unwrap()[..2], [0x1f, 0x8b]);
 
     // A project comes back the same, even when its support block is on the never-use list now.
+    r.app.state.paint = Paint::default(); // hidden paint from the one-map picture is not saved
     r.app.state.settings.support = "stone".into();
     r.app.changed(&ctx);
     r.ready();
     let (state, center, colors) = (r.app.state.clone(), r.app.center, r.app.made.as_ref().unwrap().colors.clone());
     let picture = r.app.picture.clone().unwrap();
-    std::fs::write(file("cat.mapart.json"), state.to_project("cat.png", &picture.file, center)).unwrap();
+    std::fs::write(file("cat.mapart.json"), state.to_project("cat.png", &picture.file, center, None)).unwrap();
     r.app.state.banned = vec!["stone".into()];
     r.app.state.settings.columns = 1;
     r.app.blocks_changed(&ctx);

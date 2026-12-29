@@ -67,6 +67,33 @@ fn chests_count_whole_slots_and_only_tall_builds_get_a_warning() {
 }
 
 #[test]
+fn swaps_and_paint_change_blocks_not_heights() {
+    let (width, height) = (MAP, MAP);
+    let data = (0..width * height).flat_map(|i| [(i % 128 * 2) as u8, (i / 128) as u8, 90, if i == 0 { 0 } else { 255 }]).collect();
+    let img = Pixels { width, height, data };
+    let v = &versions()[0];
+    let blocks: Vec<&Block> = resolve_choices(v, &Choices::new(), &[]).into_iter().flatten().collect();
+    let support = resolve_support(v, "cobblestone", &[]).unwrap();
+    let options = BuildOptions { stair: Stair::Classic, matching: Match::Oklab, dither: Dither::Floyd, strength: 1.0, max_height: 384, under_all: false };
+    let plain = make_build(&img, &blocks, support, options).unwrap();
+    let from = parts_lists(&plain).whole.iter().find(|p| p.id != support.id).unwrap().id.clone();
+    let to = closest(v, &from, &[])[0];
+    let changes = Changes { swap: [(from.as_str(), to)].into(), paint: Default::default() };
+    let swapped = make_changed_build(&img, &blocks, support, options, &changes).unwrap();
+    assert!(!parts_lists(&swapped).whole.iter().any(|p| p.id == from));
+    let diamond = v.blocks.iter().find(|b| b.id == "diamond_block").unwrap();
+    let changes = Changes { swap: Default::default(), paint: [(70 * 128 + 70, diamond), (0, diamond)].into() };
+    let painted = make_changed_build(&img, &blocks, support, options, &changes).unwrap();
+    assert_eq!(parts_lists(&painted).whole.iter().find(|p| p.id == "diamond_block").unwrap().count, 1);
+    assert_eq!(painted.size[1], plain.size[1]);
+    let changed: Vec<usize> = same_sections(&plain, &painted).iter().enumerate().filter(|(_, same)| !**same).map(|(s, _)| s).collect();
+    assert_eq!(changed, [4 * 8 + 4]);
+    let mut swaps = Swaps::from([("a".into(), "b".into())]);
+    add_swap(&mut swaps, "b", "c");
+    assert_eq!(swaps, Swaps::from([("a".into(), "c".into()), ("b".into(), "c".into())]));
+}
+
+#[test]
 fn rare_letters_in_a_name_are_written_the_way_java_reads_them() {
     let file = litematic(&build(1, Stair::Off, false), 1, "aé𝒜", 0).unwrap();
     let want = [0, 9, 0x61, 0xc3, 0xa9, 0xed, 0xa0, 0xb5, 0xed, 0xb2, 0x9c]; // the JavaScript test has the same bytes

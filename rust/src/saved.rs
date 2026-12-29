@@ -1,6 +1,8 @@
 //! Settings, presets and projects on disk, in the same format as the original app, so files open in both.
 use crate::build::BuildOptions;
-use crate::data::{versions, Block, Choices, Version, COLORS};
+use crate::data::{versions, Block, Choices, Spots, Swaps, Version, COLORS};
+use crate::quantize::Pixels;
+use std::io::{Read, Write};
 use crate::picture::{Fit, Framing};
 use crate::quantize::{Dither, Match, Stair};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -154,12 +156,36 @@ impl Preset {
 pub const ACCENTS: [(&str, &str, &str); 5] = [("grass", "", "Grass"), ("diamond", "", "Diamond"), ("redstone", "", "Redstone"), ("gold", "", "Gold"), ("amethyst", "", "Amethyst")];
 pub const BACKGROUNDS: [(&str, &str, &str); 4] = [("paper", "", "Paper"), ("stone", "", "Stone bricks"), ("planks", "", "Planks"), ("plain", "", "Plain")];
 
+/// Painted blocks. `place` says which part of the picture they were painted on.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Paint { pub place: String, pub spots: Spots }
+
+/// The scaled picture inside a project: gzip, then base64. The website reads and writes the same.
+fn pack(p: &Pixels) -> Value {
+    let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    let bytes = z.write_all(&p.data).and_then(|_| z.finish()).expect("writing to memory cannot fail");
+    json!({ "width": p.width, "height": p.height, "data": STANDARD.encode(bytes) })
+}
+/// None when there is nothing, or it is damaged: then the picture is scaled again.
+fn unpack(v: &Value) -> Option<Pixels> {
+    let (width, height) = (v["width"].as_u64()? as usize, v["height"].as_u64()? as usize);
+    let size = width.checked_mul(height)?.checked_mul(4).filter(|n| *n <= 256 * 4 << 14)?;
+    let zipped = STANDARD.decode(v["data"].as_str()?).ok()?;
+    let mut data = vec![];
+    flate2::read::GzDecoder::new(&zipped[..]).take(size as u64 + 1).read_to_end(&mut data).ok()?;
+    (data.len() == size).then_some(Pixels { width, height, data })
+}
+
 /// Everything the window remembers. A project is the same without the presets and the look, plus the picture.
 #[derive(Clone, PartialEq, Debug)]
 pub struct State {
     pub settings: Settings,
     pub choices: Choices,
     pub banned: Vec<String>,
+    pub swaps: Swaps,
+    pub paint: Paint,
+    /// How many of each block the user already owns.
+    pub have: BTreeMap<String, u64>,
     /// Collected items.
     pub ticked: BTreeSet<String>,
     /// Finished sections, and the fingerprint of the build they belong to.
@@ -178,7 +204,7 @@ pub struct State {
 }
 impl Default for State {
     fn default() -> Self {
-        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), crop: (String::new(), [0.5; 2]), theme: "light dark".into(), accent: ACCENTS[0].0, background: BACKGROUNDS[0].0 }
+        Self { settings: Settings::default(), choices: Choices::new(), banned: vec![], swaps: Swaps::new(), paint: Paint::default(), have: BTreeMap::new(), ticked: BTreeSet::new(), finished: BTreeSet::new(), finished_build: 0, place: [0, 0, 100], presets: BTreeMap::new(), crop: (String::new(), [0.5; 2]), theme: "light dark".into(), accent: ACCENTS[0].0, background: BACKGROUNDS[0].0 }
     }
 }
 
@@ -196,14 +222,25 @@ pub fn merge_presets(before: &BTreeMap<String, Preset>, mine: &BTreeMap<String, 
 
 const APP: &str = "map-art-generator";
 
-pub struct OpenedProject { pub picture_name: String, pub picture: Vec<u8>, pub center: [f64; 2] }
+pub struct OpenedProject { pub picture_name: String, pub picture: Vec<u8>, pub center: [f64; 2], pub pixels: Option<Pixels> }
 
 impl State {
     fn shared(&self) -> Value {
-        json!({ "form": self.settings.to_form(), "choices": choices_json(&self.choices), "banned": self.banned, "ticked": self.ticked, "finished": { "build": self.finished_build, "sections": self.finished }, "place": self.place.map(|v| v.to_string()) })
+        json!({ "form": self.settings.to_form(), "choices": choices_json(&self.choices), "banned": self.banned, "swaps": self.swaps, "paint": self.paint_json(), "have": self.have, "ticked": self.ticked, "finished": { "build": self.finished_build, "sections": self.finished }, "place": self.place.map(|v| v.to_string()) })
+    }
+    fn paint_json(&self) -> Value {
+        let mut spots: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, id) in &self.paint.spots { spots.entry(id).or_default().push(*i); }
+        json!({ "place": self.paint.place, "spots": spots })
     }
     fn read_shared(&mut self, v: &Value) {
         self.settings.read_form(&v["form"]);
+        if let Some(s) = v["swaps"].as_object() { self.swaps = s.iter().filter_map(|(a, b)| Some((a.clone(), b.as_str()?.into()))).collect(); }
+        if let Some(spots) = v["paint"]["spots"].as_object() {
+            let spots = spots.iter().flat_map(|(id, all)| all.as_array().into_iter().flatten().filter_map(move |i| Some((i.as_u64()? as usize, id.clone())))).collect();
+            self.paint = Paint { place: v["paint"]["place"].as_str().unwrap_or_default().into(), spots };
+        }
+        if let Some(h) = v["have"].as_object() { self.have = h.iter().filter_map(|(id, n)| Some((id.clone(), n.as_u64().filter(|n| *n > 0)?))).collect(); }
         if let Some(p) = Preset::read(&json!({ "choices": v["choices"], "banned": v["banned"], "support": "" })) { (self.choices, self.banned) = (p.choices, p.banned); }
         if let Some(t) = v["ticked"].as_array() { self.ticked = t.iter().filter_map(|t| t.as_str().map(Into::into)).collect(); }
         if let Some(s) = v["finished"]["sections"].as_array() {
@@ -235,8 +272,10 @@ impl State {
         s
     }
 
-    pub fn to_project(&self, picture_name: &str, picture: &[u8], center: [f64; 2]) -> String {
+    pub fn to_project(&self, picture_name: &str, picture: &[u8], center: [f64; 2], pixels: Option<&Pixels>) -> String {
         let mut v = self.shared();
+        v["paint"].as_object_mut().unwrap().remove("place");
+        if let Some(p) = pixels { v["pixels"] = pack(p); }
         let mime = image::guess_format(picture).map_or("application/octet-stream", |f| f.to_mime_type());
         v["app"] = APP.into();
         v["center"] = json!({ "x": center[0], "y": center[1] });
@@ -251,7 +290,7 @@ impl State {
         let picture = STANDARD.decode(data).ok()?;
         self.read_shared(&v);
         let at = |k: &str| v["center"][k].as_f64().filter(|c| (0.0..=1.0).contains(c)).unwrap_or(0.5);
-        Some(OpenedProject { picture_name: v["picture"]["name"].as_str().unwrap_or("picture").into(), picture, center: [at("x"), at("y")] })
+        Some(OpenedProject { picture_name: v["picture"]["name"].as_str().unwrap_or("picture").into(), picture, center: [at("x"), at("y")], pixels: unpack(&v["pixels"]) })
     }
 }
 
@@ -267,6 +306,9 @@ mod tests {
         };
         s.choices = [(8, Some("white_carpet".to_string())), (9, None)].into();
         s.banned = vec!["stone".into()];
+        s.swaps = [("sand".to_string(), "stone".to_string())].into();
+        s.paint.spots = [(3, "dirt".to_string()), (9, "stone".to_string())].into();
+        s.have = [("stone".to_string(), 5)].into();
         s.ticked = ["cobblestone".to_string()].into();
         (s.finished, s.finished_build) = ([0, 63].into(), 4_000_000_000);
         s.place = [-500, 70, 12];
@@ -285,11 +327,13 @@ mod tests {
         let (name, p) = Preset::from_file(&s.presets["Mine"].to_file("Mine"), "x.json").unwrap();
         assert_eq!((name.as_str(), &p), ("Mine", &s.presets["Mine"]));
 
-        let text = changed().to_project("cat.png", &[1, 2, 3], [0.25, 0.75]);
+        let pixels = Pixels { width: 2, height: 1, data: vec![1, 2, 3, 4, 5, 6, 7, 8] };
+        let text = changed().to_project("cat.png", &[1, 2, 3], [0.25, 0.75], Some(&pixels));
         let mut fresh = State::default();
         let opened = fresh.open_project(&text).unwrap();
         assert_eq!((opened.picture_name.as_str(), opened.picture, opened.center), ("cat.png", vec![1, 2, 3], [0.25, 0.75]));
         assert_eq!(fresh, changed());
+        assert_eq!(opened.pixels.unwrap().data, pixels.data);
     }
 
     #[test]

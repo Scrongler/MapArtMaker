@@ -158,6 +158,28 @@ pub fn preset(v: &'static Version, name: &str) -> (Choices, &'static str) {
     }
 }
 
+/// Every place of a block gets another one: block ID to block ID.
+pub type Swaps = BTreeMap<String, String>;
+/// Blocks the user painted: the pixel, counted row by row, and the block ID.
+pub type Spots = BTreeMap<usize, String>;
+
+/// Swaps what is on the map now, so blocks that were swapped before go along.
+pub fn add_swap(swaps: &mut Swaps, from: &str, to: &str) {
+    for b in swaps.values_mut().filter(|b| *b == from) { *b = to.into(); }
+    swaps.entry(from.into()).or_insert_with(|| to.into());
+    swaps.retain(|a, b| a != b);
+}
+
+/// Blocks to swap this one for, the closest map color first.
+pub fn closest(v: &'static Version, id: &str, banned: &[String]) -> Vec<&'static Block> {
+    let Some(from) = v.blocks.iter().find(|b| b.id == id) else { return vec![] };
+    let want = rgb_of(from.color * 4 + 2);
+    let far = |b: &&Block| rgb_of(b.color * 4 + 2).iter().zip(want).map(|(&a, w)| (a as i32 - w as i32).pow(2)).sum::<i32>();
+    let mut all: Vec<&Block> = v.blocks.iter().filter(|b| b.id != id && !banned.contains(&b.id)).collect();
+    all.sort_by_key(far);
+    all
+}
+
 /// "oak_log" -> "Oak Log"
 pub fn name_of(id: &str) -> String {
     let word = |w: &str| w[..1].to_uppercase() + &w[1..];

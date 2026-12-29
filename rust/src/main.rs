@@ -1,7 +1,7 @@
 //! The window. Everything slow happens on a second thread, so it never freezes.
 #![windows_subsystem = "windows"]
 use egui::*;
-use map_art_generator::{build::*, data::*, jobs::*, picture::*, quantize::{Dither, Match, Stair}, saved::*, textures};
+use map_art_generator::{build::*, data::*, jobs::*, picture::*, quantize::{Dither, Match, Pixels, Stair}, saved::*, textures};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -16,6 +16,10 @@ const BIG_BUILD: u32 = 16;
 const SAVED: Duration = Duration::from_millis(1500);
 const READING: &str = "Reading textures…";
 const HIDDEN: &str = "The build changed, so your finished sections are hidden. Undo the change to get them back. Ticking a section now starts a new list.";
+const PAINT_HIDDEN: &str = "The picture sits differently on the map now, so your painted blocks are hidden. Undo the change to get them back.";
+const ERASER: &str = "eraser";
+/// Steps that can be undone.
+const STEPS: usize = 100;
 /// Largest texture piece; the preview of a big build is cut into these.
 const TILE: usize = 1024;
 /// Icons next to each other in their sheet. Each has its own edge repeated around it, so no sliver of a neighbor shows.
@@ -158,8 +162,33 @@ enum Sort { Name, Count, Stacks }
 #[derive(Clone, Copy, PartialEq)]
 enum Scope { Whole, Most, Map(usize) }
 
+/// Everything a build is made from, for undo and redo.
+#[derive(Clone, PartialEq)]
+struct Step { settings: Settings, choices: Choices, banned: Vec<String>, swaps: Swaps, paint: Paint, center: [f64; 2] }
+
+/// The settings that change blocks; the others only change the view or the next save.
+fn blocks_only(s: &Settings) -> Settings { Settings { map_grid: false, chunk_grid: false, wall: false, split: false, first_map: 0, ..s.clone() } }
+
 struct App {
     state: State,
+    past: Vec<Step>,
+    future: Vec<Step>,
+    /// What the newest build is made from.
+    now: Option<Step>,
+    /// The scaled picture out of a project, for as long as the picture stays put.
+    fixed: Option<(String, Arc<Pixels>)>,
+    /// The place of the build that was asked for last.
+    building: String,
+    /// What `made` came from, its picture, and its place.
+    made_from: Option<(Step, Arc<Picture>, String)>,
+    painting: bool,
+    paint_with: String,
+    /// The spots of the line being drawn, and where it is now.
+    stroke: Option<(Spots, [usize; 2])>,
+    swap_from: String,
+    swap_to: String,
+    /// The map as it looks after the swap, and which swap that is.
+    swap_preview: Option<((String, String), MapTiles, usize)>,
     stored: String,
     /// The presets as they were last stored.
     stored_presets: BTreeMap<String, Preset>,
@@ -175,7 +204,7 @@ struct App {
     light: usize,
     undithered: MapTiles,
     /// What `undithered` belongs to, or is being made for, and the number of that job.
-    undithered_for: Option<(Settings, Choices, Vec<String>, [f64; 2])>,
+    undithered_for: Option<(Settings, Choices, Vec<String>, Swaps, [f64; 2])>,
     undithered_job: u64,
     preview: MapTiles,
     /// The map with only the ticked blocks, and the ticks it was drawn for.
@@ -239,7 +268,7 @@ impl App {
         let mut app = Self {
             stored: state.to_json(), stored_presets: state.presets.clone(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, made_job: 0, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, preview_zoom: 1.0,
             logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), papers: [drawing(&ctx, PAPER, 26), drawing(&ctx, STONE, 41), drawing(&ctx, PLANKS, 41)], split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
-            preset, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
+            preset, past: vec![], future: vec![], now: None, fixed: None, building: String::new(), made_from: None, painting: false, paint_with: String::new(), stroke: None, swap_from: String::new(), swap_to: String::new(), swap_preview: None, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
         };
         let icons = stored_icons();
         if icons.is_empty() {
@@ -328,7 +357,12 @@ impl App {
                 self.undithered_for = None;
                 self.picture_file = name.into();
                 // The same picture keeps its crop.
-                if self.state.crop.0 == opened { self.center = self.state.crop.1; } else { (self.center, self.state.settings.zoom) = ([0.5; 2], 1.0); }
+                if self.state.crop.0 == opened { self.center = self.state.crop.1; }
+                else {
+                    (self.center, self.state.settings.zoom) = ([0.5; 2], 1.0);
+                    (self.state.swaps, self.state.paint, self.fixed) = (Swaps::new(), Paint::default(), None);
+                    self.forget_steps();
+                }
                 self.tab = TABS[0];
                 self.changed(ctx);
             }
@@ -352,7 +386,11 @@ impl App {
                 self.center = p.center;
                 self.preset.clear();
                 self.tab = TABS[0];
-                self.blocks_changed(ctx);
+                self.fixed = None;
+                self.forget_steps();
+                self.blocks_changed(ctx); // this also moves the crop inside the picture
+                self.state.paint.place = if self.state.paint.spots.is_empty() { String::new() } else { self.place() };
+                self.fixed = p.pixels.map(|pixels| (self.framing_key(), Arc::new(pixels)));
             }
             Err(e) => self.error = e,
         }
@@ -386,6 +424,53 @@ impl App {
     }
 
     // ---- Changes ----
+
+    /// Which part of the picture is on the map. Painted spots belong to one place.
+    fn place(&self) -> String {
+        let s = &self.state.settings;
+        let crop = if s.fit == Fit::Crop { format!("{} {:.6} {:.6}", s.zoom, self.center[0], self.center[1]) } else { String::new() };
+        format!("{} {} {:?} {crop}", s.columns, s.rows, s.fit)
+    }
+    /// Everything that goes into scaling the picture.
+    fn framing_key(&self) -> String {
+        let s = &self.state.settings;
+        format!("{} {:?} {} {:?}", self.place(), s.bars, s.fill, s.fill_color)
+    }
+    fn spots(&self) -> Spots { if self.state.paint.place == self.place() { self.state.paint.spots.clone() } else { Spots::new() } }
+
+    // ---- Undo and redo ----
+
+    fn step(&self) -> Step {
+        let s = &self.state;
+        Step { settings: blocks_only(&s.settings), choices: s.choices.clone(), banned: s.banned.clone(), swaps: s.swaps.clone(), paint: s.paint.clone(), center: self.center }
+    }
+    /// Notes the newest settings as a step, unless nothing changed.
+    fn record(&mut self) {
+        let next = self.step();
+        if self.now.as_ref() == Some(&next) { return; }
+        if let Some(now) = self.now.replace(next) {
+            self.past.push(now);
+            if self.past.len() > STEPS { self.past.remove(0); }
+            self.future.clear();
+        }
+    }
+    fn forget_steps(&mut self) {
+        self.past.clear();
+        self.future.clear();
+        self.now = None;
+    }
+    fn travel(&mut self, ctx: &Context, back: bool) {
+        if self.picture.is_none() || self.now.is_none() { return; }
+        self.record(); // the last change may not have settled yet
+        let Some(next) = (if back { self.past.pop() } else { self.future.pop() }) else { return };
+        let now = self.now.replace(next.clone()).unwrap();
+        if back { self.future.push(now) } else { self.past.push(now) }
+        let view = self.state.settings.clone();
+        self.state.settings = Settings { map_grid: view.map_grid, chunk_grid: view.chunk_grid, wall: view.wall, split: view.split, first_map: view.first_map, ..next.settings };
+        (self.state.choices, self.state.banned, self.state.swaps, self.state.paint, self.center) = (next.choices, next.banned, next.swaps, next.paint, next.center);
+        self.preset.clear();
+        self.blocks_changed(ctx);
+    }
 
     fn fix_support(&mut self) {
         if let Ok(b) = resolve_support(self.state.settings.version(), &self.state.settings.support, &self.state.banned) { self.state.settings.support = b.id.clone(); }
@@ -422,7 +507,10 @@ impl App {
             self.error = format!("{} × {} is {maps} maps. This app can make up to {MAX_MAPS} at once, so split the picture into parts.", s.columns, s.rows);
             return;
         }
-        let Some(job) = self.job(s.columns as usize * MAP, s.rows as usize * MAP) else { return };
+        let Some(mut job) = self.job(s.columns as usize * MAP, s.rows as usize * MAP) else { return };
+        self.record();
+        self.building = self.place();
+        job.spots = self.spots();
         let _ = self.tasks.send(Task::Build(self.last_job, Box::new(job)));
     }
 
@@ -431,7 +519,8 @@ impl App {
         let s = &self.state.settings;
         Some(Job {
             picture: self.picture.clone()?, framing: s.framing(self.center), width, height, version: s.version(), choices: self.state.choices.clone(),
-            banned: self.state.banned.clone(), support: s.support.clone(), sliders: s.sliders.map(|v| v as f64), options: s.options(),
+            banned: self.state.banned.clone(), support: s.support.clone(), swaps: self.state.swaps.clone(), spots: Spots::new(),
+            fixed: self.fixed.as_ref().filter(|(key, _)| *key == self.framing_key()).map(|(_, p)| p.clone()), sliders: s.sliders.map(|v| v as f64), options: s.options(),
         })
     }
 
@@ -452,7 +541,7 @@ impl App {
     /// The map without dithering, in full size. Dithering and its strength don't change it, so it stays while their settings move.
     fn start_undithered(&mut self, ctx: &Context) {
         let s = &self.state.settings;
-        let wanted = Some((Settings { dither: Dither::None, strength: 0, ..s.clone() }, self.state.choices.clone(), self.state.banned.clone(), self.center));
+        let wanted = Some((Settings { dither: Dither::None, strength: 0, ..s.clone() }, self.state.choices.clone(), self.state.banned.clone(), self.state.swaps.clone(), self.center));
         if wanted == self.undithered_for { return; }
         let Some(job) = self.job(s.columns as usize * MAP, s.rows as usize * MAP) else { return };
         self.undithered_for = wanted;
@@ -483,7 +572,12 @@ impl App {
                     Some(b) => format!("Ready. {} wide, {} high, {} long, with the extra north row.", b.size[0], b.size[1], b.size[2]),
                     None => "Ready. These colors can only be saved as a map file.".into(),
                 };
+                let changed = self.keep_finished(&made);
+                if changed > 0 { self.status = format!("{} {} changed, so the tick is gone there.", self.status, if changed == 1 { "1 finished section has".into() } else { format!("{changed} finished sections have") }); }
                 if self.sections_hidden(&made) { self.status = format!("{} {HIDDEN}", self.status); }
+                if made.build.is_some() && !self.state.paint.spots.is_empty() && self.spots().is_empty() { self.status = format!("{} {PAINT_HIDDEN}", self.status); }
+                self.made_from = self.picture.clone().map(|p| (self.step(), p, self.building.clone()));
+                self.swap_preview = None;
                 if let Scope::Map(i) = self.scope && i >= made.parts.maps.len() { self.scope = Scope::Whole; }
                 (self.made, self.made_job) = (Some(made), id);
             }
@@ -500,6 +594,147 @@ impl App {
                 self.set_icons(ctx, icons);
             }
             Done::Saved(Err(e)) | Done::Textures(_, Err(e)) => { self.status.clear(); self.error = e; }
+        }
+    }
+
+    /// After painting or swapping, the finished sections that did not change stay finished. Returns how many did change.
+    fn keep_finished(&mut self, made: &Made) -> usize {
+        let step = self.step();
+        let (Some(old), Some((was, picture, _))) = (&self.made, &self.made_from) else { return 0 };
+        let (Some(a), Some(b)) = (&old.build, &made.build) else { return 0 };
+        let rest = |s: &Step| (Settings { support: String::new(), ..s.settings.clone() }, s.choices.clone(), s.banned.clone(), s.center);
+        let same_picture = self.picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, picture));
+        let touched = was.paint != step.paint || was.swaps != step.swaps;
+        if self.state.finished.is_empty() || !same_picture || old.print != self.state.finished_build || !touched || rest(was) != rest(&step) { return 0; }
+        let same = same_sections(a, b);
+        let before = self.state.finished.len();
+        self.state.finished.retain(|&s| same.get(s) == Some(&true));
+        self.state.finished_build = made.print;
+        before - self.state.finished.len()
+    }
+
+    // ---- Swap a block, and paint ----
+
+    fn swap_box(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let version = self.state.settings.version();
+        let Some(made) = self.made.clone() else { return };
+        let mut stop = None;
+        if made.build.is_some() {
+            ui.collapsing("Swap a block", |ui| {
+                let here: Vec<&str> = made.parts.whole.iter().map(|p| p.id.as_str()).collect();
+                if !here.contains(&self.swap_from.as_str()) { self.swap_from = here.first().map_or(String::new(), |s| (*s).into()); }
+                let targets = closest(version, &self.swap_from, &self.state.banned);
+                if !targets.iter().any(|b| b.id == self.swap_to) { self.swap_to = targets.first().map_or(String::new(), |b| b.id.clone()); }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Replace");
+                    let was = self.swap_from.clone();
+                    ComboBox::from_id_salt("swap from").selected_text(name_of(&self.swap_from)).width(170.0).show_ui(ui, |ui| for id in &here { ui.selectable_value(&mut self.swap_from, (*id).to_owned(), name_of(id)); });
+                    if was != self.swap_from { self.swap_to.clear(); }
+                    ui.label("with");
+                    ComboBox::from_id_salt("swap to").selected_text(name_of(&self.swap_to)).width(170.0).show_ui(ui, |ui| for b in &targets { ui.selectable_value(&mut self.swap_to, b.id.clone(), name_of(&b.id)); });
+                    if ui.button("Swap").blocky().clicked() && !self.swap_to.is_empty() {
+                        let (from, to) = (self.swap_from.clone(), self.swap_to.clone());
+                        add_swap(&mut self.state.swaps, &from, &to);
+                        for id in self.state.paint.spots.values_mut().filter(|id| **id == from) { *id = to.clone(); }
+                        if self.state.settings.support == from && version.blocks.iter().any(|b| b.id == to && b.kind == 0) { self.state.settings.support = to; }
+                        self.changed(&ctx);
+                    }
+                });
+                self.show_swap(ui, &made);
+            });
+        }
+        ui.horizontal_wrapped(|ui| for (from, to) in &self.state.swaps {
+            if ui.button(format!("{} → {} ×", name_of(from), name_of(to))).blocky().on_hover_text("Stop this swap").clicked() { stop = Some(from.clone()); }
+        });
+        if let Some(from) = stop { self.state.swaps.remove(&from); self.changed(&ctx); }
+    }
+
+    /// Draws the map as it will look, before anything is swapped.
+    fn show_swap(&mut self, ui: &mut Ui, made: &Made) {
+        let Some(build) = &made.build else { return };
+        let version = self.state.settings.version();
+        let Some(to) = version.blocks.iter().find(|b| b.id == self.swap_to) else { return };
+        let key = (self.swap_from.clone(), self.swap_to.clone());
+        if self.swap_preview.as_ref().is_none_or(|(k, ..)| *k != key) {
+            let mut count = 0;
+            let colors: Vec<u8> = made.colors.iter().zip(&made.tops[made.width..]).map(|(&c, top)| if c != 0 && build.palette[top.block as usize].id == key.0 { count += 1; to.color * 4 + (c & 3) } else { c }).collect();
+            self.swap_preview = Some((key, map_tiles(ui.ctx(), &colors, made.width), count));
+        }
+        let Some((_, tiles, count)) = &self.swap_preview else { return };
+        let holds = if self.swap_from == self.state.settings.support && to.kind != 0 { format!(" {} cannot hold other blocks up, so {} stays where it does that.", name_of(&to.id), name_of(&self.swap_from)) } else { String::new() };
+        let what = if *count > 0 { format!("{} spots change, and the map will look like this:", thousands(*count as u64)) } else { "The map will look the same:".into() };
+        ui.weak(format!("The closest colors are at the top of the list. {what}{holds}"));
+        let shape = made.height as f32 / made.width as f32;
+        let width = whole_map_width(ui.available_width(), ui.ctx().content_rect().height() * 0.38, shape);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, width * shape), Sense::hover());
+        empty_background(ui, rect);
+        paint_map(ui, tiles, rect.min, width / made.width as f32, Color32::WHITE);
+    }
+
+    fn paint_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let version = self.state.settings.version();
+        let here: Vec<String> = self.made.as_ref().map_or(vec![], |m| m.parts.whole.iter().map(|p| p.id.clone()).collect());
+        if self.paint_with.is_empty() { self.paint_with = here.first().cloned().unwrap_or_else(|| "white_wool".into()); }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Paint with");
+            let name = |id: &str| if id == ERASER { "Eraser".to_owned() } else { name_of(id) };
+            ComboBox::from_id_salt("paint with").selected_text(name(&self.paint_with)).width(170.0).show_ui(ui, |ui| {
+                ui.weak("Take paint away");
+                ui.selectable_value(&mut self.paint_with, ERASER.into(), "Eraser");
+                ui.weak("In this map");
+                for id in &here { ui.selectable_value(&mut self.paint_with, id.clone(), name_of(id)); }
+                ui.weak("All blocks");
+                let mut rest: Vec<&str> = version.blocks.iter().map(|b| b.id.as_str()).filter(|id| !here.iter().any(|h| h == id) && !self.state.banned.iter().any(|b| b == id)).collect();
+                rest.sort_unstable();
+                for id in rest { ui.selectable_value(&mut self.paint_with, id.into(), name_of(id)); }
+            });
+            if ui.add_enabled(!self.spots().is_empty(), Button::new("Remove all paint")).blocky().clicked() {
+                self.state.paint = Paint::default();
+                self.changed(&ctx);
+            }
+        });
+        ui.weak("Click or drag on the map. Hold Alt and click to take the block under the pointer.");
+    }
+
+    /// Paints where the pointer is. The preview shows it at once; the build follows when the button is let go.
+    fn paint_on(&mut self, ui: &Ui, r: &Response, rect: Rect, scale: f32, made: &Made) {
+        let Some(build) = &made.build else { return };
+        // The map on screen must be the one that is being made.
+        let current = self.made_from.as_ref().is_some_and(|(_, p, place)| *place == self.place() && self.picture.as_ref().is_some_and(|q| Arc::ptr_eq(p, q)));
+        // A quick click can begin and end between two frames, so it has to count too.
+        let held = r.is_pointer_button_down_on();
+        let pixel = |p: Pos2| { let v = (p - rect.min) / scale; rect.contains(p).then(|| [(v.x as usize).min(made.width - 1), (v.y as usize).min(made.height - 1)]) };
+        let spot = r.interact_pointer_pos().and_then(pixel);
+        let fresh = r.clicked() || (held && ui.input(|i| i.pointer.primary_pressed()));
+        if fresh && self.stroke.is_none() && current && let Some([x, z]) = spot {
+            if ui.input(|i| i.modifiers.alt) {
+                let top = made.tops[(z + 1) * made.width + x];
+                if top.y >= 0 { self.paint_with = build.palette[top.block as usize].id.clone(); }
+            } else { self.stroke = Some((Spots::new(), [x, z])); }
+        }
+        if let (Some((spots, last)), Some(to)) = (&mut self.stroke, spot) {
+            let steps = last[0].abs_diff(to[0]).max(last[1].abs_diff(to[1])).max(1);
+            for i in 0..=steps {
+                let [x, z] = [0, 1].map(|k| (last[k] as f64 + (to[k] as f64 - last[k] as f64) * i as f64 / steps as f64).round() as usize);
+                if made.colors[z * made.width + x] != 0 { spots.insert(z * made.width + x, self.paint_with.clone()); } // nothing is built where it is empty
+            }
+            *last = to;
+        }
+        if let Some((spots, _)) = &self.stroke {
+            let version = self.state.settings.version();
+            for (&i, id) in spots {
+                let Some(b) = version.blocks.iter().find(|b| b.id == *id) else { continue };
+                let [red, green, blue] = rgb_of(b.color * 4 + (made.colors[i] & 3));
+                ui.painter().rect_filled(Rect::from_min_size(rect.min + vec2((i % made.width) as f32, (i / made.width) as f32) * scale, Vec2::splat(scale)), 0.0, Color32::from_rgb(red, green, blue));
+            }
+        }
+        if !held && let Some((done, _)) = self.stroke.take() && !done.is_empty() {
+            let mut all = self.spots();
+            for (i, id) in done { if id == ERASER { all.remove(&i); } else { all.insert(i, id); } }
+            self.state.paint = Paint { place: self.place(), spots: all };
+            self.changed(&ui.ctx().clone());
         }
     }
 
@@ -732,9 +967,8 @@ impl App {
 
         if self.state.accent != look { self.apply_theme(&ctx); }
         // Some settings only change the view or the next save.
-        let still = |s: &Settings| Settings { map_grid: false, chunk_grid: false, wall: false, split: false, first_map: 0, ..s.clone() };
         if self.state.settings.version != before.version { self.blocks_changed(&ctx); }
-        else if still(&self.state.settings) != still(&before) { self.changed(&ctx); }
+        else if blocks_only(&self.state.settings) != blocks_only(&before) { self.changed(&ctx); }
 
     }
 
@@ -790,6 +1024,7 @@ impl App {
             ui.strong("In-game map");
             if ui.button("−").blocky().on_hover_text("Make preview smaller").clicked() { self.preview_zoom = (self.preview_zoom / 1.5).max(1.0); }
             if ui.button("+").blocky().on_hover_text("Make preview bigger").clicked() { self.preview_zoom = (self.preview_zoom * 1.5).min(16.0); }
+            ui.checkbox(&mut self.painting, "Paint");
             if self.hover.is_empty() { ui.weak("Drag the white line to compare"); } else { ui.label(&self.hover); }
         });
         ui.horizontal_wrapped(|ui| {
@@ -801,6 +1036,7 @@ impl App {
             ComboBox::from_id_salt("light").selected_text(&LIGHTS[self.light]["name"]).width(130.0).show_ui(ui, |ui| for (i, l) in LIGHTS.iter().enumerate() { ui.selectable_value(&mut self.light, i, &l["name"]); });
         });
         if self.light > 0 { ui.weak(&LIGHTS[self.light]["note"]); }
+        if self.painting { self.paint_bar(ui); }
         self.map_view(ui);
         ui.collapsing("Original picture", |ui| {
             if self.state.settings.fit == Fit::Crop { ui.weak("Drag to move, scroll to zoom."); }
@@ -855,8 +1091,8 @@ impl App {
         let size = vec2(width, width * shape) * self.preview_zoom;
         let mut outer = size + 2.0 * around;
         if on_wall { outer.x = outer.x.max(room); }
-        ui.horizontal_top(|ui| { ui.add_space(((room - outer.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(width * shape + 2.0 * around.y + 14.0).scroll_source(containers::scroll_area::ScrollSource::ALL).show(ui, |ui| {
-            let (all, r) = ui.allocate_exact_size(outer, Sense::hover());
+        ui.horizontal_top(|ui| { ui.add_space(((room - outer.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(width * shape + 2.0 * around.y + 14.0).scroll_source(containers::scroll_area::ScrollSource { drag: !self.painting, ..containers::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
+            let (all, r) = ui.allocate_exact_size(outer, if self.painting { Sense::click_and_drag() } else { Sense::hover() });
             let rect = Rect::from_center_size(all.center(), size);
             if on_wall {
                 // One map covers one block, as in the game. Very small ones are drawn bigger, or there would be thousands.
@@ -868,7 +1104,7 @@ impl App {
                 ui.painter().rect_filled(rect.expand(3.0), 0.0, Color32::from_rgb(0x8a, 0x62, 0x38));
             }
             empty_background(ui, rect);
-            let Some(made) = &self.made else { return };
+            let Some(made) = self.made.clone() else { return };
             let scale = size.x / made.width as f32;
             paint_map(ui, &self.preview, rect.min, scale, light);
             let lines = |every: usize, stroke: Stroke| {
@@ -886,6 +1122,7 @@ impl App {
                 };
                 self.hover = format!("Column {}, row {}: {what}", x + 1, z + 1);
             }
+            if self.painting { self.paint_on(ui, &r, rect, scale, &made); }
             before_after(ui, rect, &mut self.split, |ui| {
                 if self.before_undithered { paint_map(ui, &self.undithered, rect.min, scale, light); }
                 else if let Some(original) = &self.original { ui.painter().image(original.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), light); }
@@ -1108,16 +1345,26 @@ impl App {
             Scope::Most => "The most of each block that any single map needs".into(),
             scope => format!("{} blocks of {} kinds, {}", thousands(parts.iter().map(|p| p.count as u64).sum()), parts.len(), if scope == Scope::Whole { "with the north row and support blocks" } else { "with its own north row; next to a map above, that row is already built" }),
         };
-        ui.weak(if parts.is_empty() { "Nothing to build yet.".into() } else { format!("{said}. All together: {}.", chests(&parts)) });
+        // What is still to be collected. Ticked means that all of it is there.
+        let missing = |s: &Self, p: &Part| if ticked(s, p) { 0 } else { (p.count as u64).saturating_sub(s.state.have.get(&p.id).copied().unwrap_or(0)) as u32 };
+        let any_have = parts.iter().any(|p| self.state.have.contains_key(&p.id));
+        let mut total = if parts.is_empty() { "Nothing to build yet.".into() } else { format!("{said}. All together: {}.", chests(&parts)) };
+        if any_have {
+            let rest: Vec<Part> = parts.iter().map(|p| Part { count: missing(self, p), ..p.clone() }).collect();
+            let left: u64 = rest.iter().map(|p| p.count as u64).sum();
+            total += &if left > 0 { format!(" Still missing: {} blocks, {}.", thousands(left), chests(&rest)) } else { " You have everything.".into() };
+        }
+        ui.weak(total);
+        self.swap_box(ui);
         let shape = made.as_ref().filter(|m| m.build.is_some()).map(|m| m.height as f32 / m.width as f32);
         let progress = shape.map(|shape| {
             let width = whole_map_width(ui.available_width(), ui.ctx().content_rect().height() * 0.38, shape);
             ui.allocate_exact_size(vec2(ui.available_width(), width * shape + 34.0), Sense::hover()).0
         });
         let words = self.parts_search.trim().to_lowercase();
-        let name_width = (ui.available_width() - 345.0).max(115.0); // the numbers need the rest
-        ScrollArea::horizontal().id_salt("parts").auto_shrink([false, true]).show(ui, |ui| Grid::new("parts").striped(true).num_columns(5).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
-            for (text, key) in [("Block", Some(Sort::Name)), ("Amount", Some(Sort::Count)), ("Stacks", Some(Sort::Stacks)), ("Shulkers", None), ("Chests (double)", None)] {
+        let name_width = (ui.available_width() - 495.0).max(115.0); // the numbers need the rest
+        ScrollArea::horizontal().id_salt("parts").auto_shrink([false, true]).show(ui, |ui| Grid::new("parts").striped(true).num_columns(7).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
+            for (text, key) in [("Block", Some(Sort::Name)), ("Amount", Some(Sort::Count)), ("Stacks", Some(Sort::Stacks)), ("Shulkers", None), ("Chests (double)", None), ("Have", None), ("Missing", None)] {
                 let Some(key) = key else { ui.strong(text); continue };
                 let arrow = if by != key { "" } else if down { " ⏷" } else { " ⏶" };
                 if ui.add(Button::new(RichText::new(format!("{text}{arrow}")).strong()).frame(false)).on_hover_text("Sort").clicked() { self.sort = (key, if by == key { !down } else { key != Sort::Name }); }
@@ -1143,6 +1390,11 @@ impl App {
                 ui.label(format!("{:.2}", p.count as f64 / p.stack as f64 / 27.0));
                 let [_, single, double] = storage(std::slice::from_ref(p));
                 ui.label(format!("{single} ({double})")).on_hover_text("Chests, and double chests in brackets");
+                let mut have = self.state.have.get(&p.id).copied().unwrap_or(0);
+                if ui.add(DragValue::new(&mut have).range(0..=1_000_000_000u64)).on_hover_text("How many you already have. Drag, or click to type.").changed() {
+                    if have > 0 { self.state.have.insert(p.id.clone(), have); } else { self.state.have.remove(&p.id); }
+                }
+                ui.label(thousands(missing(self, p) as u64));
                 ui.end_row();
             }
         }));
@@ -1184,9 +1436,15 @@ impl App {
                 ui.label("Theme");
                 if ui.button("Open project").blocky().clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Project", &["json"]).pick_file() { self.open_project(&ctx, &path); }
                 if ui.add_enabled(self.picture.is_some(), Button::new(self.save_label("Save project"))).blocky().clicked() && let Some(p) = self.picture.clone() {
-                    let text = self.state.to_project(&self.picture_file, &p.file, self.center);
+                    let s = &self.state.settings;
+                    let pixels = (s.columns * s.rows <= MAX_MAPS).then(|| self.job(s.columns as usize * MAP, s.rows as usize * MAP)).flatten().map(|job| scaled(&job));
+                    let mut state = self.state.clone();
+                    state.paint.spots = self.spots();
+                    let text = state.to_project(&self.picture_file, &p.file, self.center, pixels.as_ref());
                     self.save_text(&format!("{}.mapart.json", p.name), &text);
                 }
+                if ui.add_enabled(!self.future.is_empty(), Button::new("Redo")).blocky().on_hover_text("Ctrl+Y").clicked() { self.travel(&ctx, false); }
+                if ui.add_enabled(!self.past.is_empty(), Button::new("Undo")).blocky().on_hover_text("Ctrl+Z").clicked() { self.travel(&ctx, true); }
             });
         });
     }
@@ -1227,15 +1485,27 @@ impl App {
         let typing = ctx.memory(|m| m.focused()).is_some_and(|id| TextEdit::load_state(&ctx, id).is_some());
         if !typing && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command))) { self.paste(&ctx); }
 
+        if !typing {
+            // Ctrl+Shift+Z first, or plain Ctrl+Z would take it.
+            let key = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+            if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::COMMAND, Key::Y) { self.travel(&ctx, false); }
+            else if key(Modifiers::COMMAND, Key::Z) { self.travel(&ctx, true); }
+        }
+
         ui.painter().rect_filled(ctx.content_rect(), 0.0, color(ui.visuals(), 0xe3e8e1, 0x121614));
         let wide = ctx.content_rect().width() >= 1100.0;
         if let Some(paper) = BACKGROUNDS.iter().position(|b| b.0 == self.state.background).and_then(|i| self.papers.get(i)) { tiles(ui, paper, ctx.content_rect(), Pos2::ZERO, 64.0, Color32::WHITE); }
         let card = card(ui.visuals());
         let bar = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(16, 9));
         Panel::top("header").frame(bar).show_inside(ui, |ui| self.header(ui, wide));
-        Panel::top("messages").frame(Frame::new().inner_margin(Margin { left: 16, right: 16, top: 7, bottom: 0 })).show_separator_line(false).show_inside(ui, |ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        Panel::top("messages").frame(Frame::new().inner_margin(Margin { left: 16, right: 16, top: 7, bottom: 0 })).show_separator_line(false).show_inside(ui, |ui| ui.horizontal_top(|ui| {
+            // Only as tall as the words: a layout that fills the height would push the page down frame after frame.
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 80.0).max(0.0));
+                let text = if self.error.is_empty() { RichText::new(&self.status) } else { RichText::new(&self.error).color(ui.visuals().error_fg_color).strong() };
+                ui.add(Label::new(text).wrap());
+            });
             if ui.button("Paste").blocky().on_hover_text("Use the picture on the clipboard").clicked() { self.paste(&ctx); }
-            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| if self.error.is_empty() { ui.label(&self.status) } else { ui.label(RichText::new(&self.error).color(ui.visuals().error_fg_color).strong()) });
         }));
         if wide {
             // The gaps between the cards.

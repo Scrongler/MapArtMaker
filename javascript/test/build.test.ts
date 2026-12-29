@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { fileOnlyColors, fingerprint, heightNote, makeBuild, MAP, mapColors, mapPart, partsLists, progressColors, SECTION, sectionParts, storage, topBlocks, type Build, type BuildOptions, type Part } from '../src/build.ts';
-import { blocksOf, dataVersion, mergePresets, PRESETS, resolveChoices, resolveSupport, rgbOf, VERSIONS, type Version } from '../src/data.ts';
+import { fileOnlyColors, fingerprint, sameSections, heightNote, makeBuild, MAP, mapColors, mapPart, partsLists, progressColors, SECTION, sectionParts, storage, topBlocks, type Build, type BuildOptions, type Part } from '../src/build.ts';
+import { addSwap, blocksOf, closest, dataVersion, mergePresets, packSpots, readSpots, resolveChanges, PRESETS, resolveChoices, resolveSupport, rgbOf, VERSIONS, type Version } from '../src/data.ts';
 import { litematic, mapDat, mapDatName, structureNbt } from '../src/export.ts';
 import LIGHTS from '../src/lights.json' with { type: 'json' };
 import { guide } from '../src/guide.ts';
+import { pack, unpack } from '../src/pack.ts';
 import { adjust, type PixelImage } from '../src/quantize.ts';
 import { newestOnly } from '../src/queue.ts';
 import { zip } from '../src/zip.ts';
@@ -329,4 +330,39 @@ test('rare letters in a name are written the way Java reads them', async () => {
   const build = make(picture(MAP, MAP, colorful));
   const file = gunzipSync(await litematic(build, dataVersion(V), 'aé𝒜'));
   assert.ok(file.includes(Buffer.from([0, 9, 0x61, 0xc3, 0xa9, 0xed, 0xa0, 0xb5, 0xed, 0xb2, 0x9c]))); // the Rust test has the same bytes
+});
+
+test('swaps and paint change blocks, not heights, and only where something is built', () => {
+  const img = picture(128, 128, withHoles);
+  const blocks = resolveChoices(V, {}, []).filter((b) => b !== undefined);
+  const support = resolveSupport(V, 'cobblestone', []);
+  const o = { ...DEFAULTS, stair: 'classic' as const };
+  const plain = makeBuild(img, blocks, support, o);
+  const from = partsLists(plain).whole.find((p) => p.id !== support.id)!.id;
+  const to = closest(V, from, [])[0].id;
+  const swapped = makeBuild(img, blocks, support, o, resolveChanges(V, { [from]: to }, new Map(), []));
+  assert.equal(tally(partsLists(swapped).whole)[from], undefined);
+  assert.ok(sameSections(plain, plain).every(Boolean));
+  const spot = 70 * 128 + 70, hole = 0;
+  const painted = makeBuild(img, blocks, support, o, resolveChanges(V, {}, new Map([[spot, 'diamond_block'], [hole, 'diamond_block']]), []));
+  assert.equal(tally(partsLists(painted).whole).diamond_block, 1);
+  assert.equal(painted.size[1], plain.size[1]);
+  const changed = sameSections(plain, painted).flatMap((same, s) => (same ? [] : [s]));
+  assert.deepEqual(changed, [4 * 8 + 4]);
+  assert.deepEqual(resolveChanges(V, { [from]: to }, new Map(), [to]).swap.size, 0);
+});
+
+test('a later swap takes earlier ones along', () => {
+  assert.deepEqual(addSwap(addSwap({}, 'a', 'b'), 'b', 'c'), { a: 'c', b: 'c' });
+  assert.deepEqual(addSwap({ a: 'b' }, 'b', 'a'), { b: 'a' });
+});
+
+test('painted spots and the scaled picture come back as they were', async () => {
+  const spots = new Map([[3, 'stone'], [9, 'stone'], [4, 'eraser']]);
+  assert.deepEqual([...readSpots(packSpots(spots))].sort(), [...spots].sort());
+  const img = picture(40, 30, colorful);
+  const back = await unpack(await pack(img));
+  assert.ok(back && back.width === 40 && back.height === 30);
+  same(back.data, img.data, 'pixels');
+  assert.equal(await unpack({ width: 1, height: 1, data: 'nonsense' }), undefined);
 });
