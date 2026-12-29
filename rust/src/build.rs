@@ -176,9 +176,8 @@ pub fn file_only_colors(img: &Pixels, colors: &[u8], o: BuildOptions) -> Vec<u8>
 /// heights, so files placed next to each other overlap without changing anything.
 pub fn map_part(build: &Build, column: usize, row: usize) -> Build {
     let (x0, z0) = (column * MAP, row * MAP);
-    let blocks = build.blocks.iter().filter(|b| {
-        (x0..x0 + MAP).contains(&(b.x as usize)) && (z0..=z0 + MAP).contains(&(b.z as usize))
-    }).map(|b| Placed { x: b.x - x0 as u16, z: b.z - z0 as u16, ..*b }).collect();
+    let first = |z: usize| build.blocks.partition_point(|b| (b.z as usize) < z); // the blocks are in order of z
+    let blocks = build.blocks[first(z0)..first(z0 + MAP + 1)].iter().filter(|b| (x0..x0 + MAP).contains(&(b.x as usize))).map(|b| Placed { x: b.x - x0 as u16, z: b.z - z0 as u16, ..*b }).collect();
     Build { size: [MAP, build.size[1], MAP + 1], palette: build.palette.clone(), blocks }
 }
 

@@ -508,6 +508,23 @@ fn everything_in_the_window_works() {
     r.frame(vec![]);
     assert!(r.app.error.contains("10000 maps") && r.app.made.is_none());
 
+    // When a file cannot be written, the old one stays whole and the app says so.
+    let blocked = |path: &std::path::Path| path.with_file_name(format!("{}.{}.tmp", file_name_of(path), std::process::id()));
+    std::fs::write(file("mine.json"), "old").unwrap();
+    std::fs::create_dir(blocked(&file("mine.json"))).unwrap();
+    assert!(write_file(&file("mine.json"), b"new").is_err());
+    assert_eq!(std::fs::read(file("mine.json")).unwrap(), b"old");
+    std::fs::remove_dir(blocked(&file("mine.json"))).unwrap();
+    write_file(&file("mine.json"), b"new").unwrap();
+    assert_eq!(std::fs::read(file("mine.json")).unwrap(), b"new");
+    let settings = blocked(&data_folder().unwrap().join("settings.json"));
+    std::fs::create_dir(&settings).unwrap();
+    r.app.state.place = [1, 2, 3];
+    r.frame(vec![]);
+    assert!(r.app.error.contains("settings are not remembered"));
+    std::fs::remove_dir(&settings).unwrap();
+    r.app.state.place = [4, 5, 6];
+
     // Remembered after closing.
     let last = r.app.state.clone();
     drop(r);

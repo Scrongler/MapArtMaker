@@ -1,5 +1,6 @@
 // Runs the original app's own code on many settings and writes down fingerprints of everything it makes.
 // Usage, from the project folder: node rust/tests/make-golden.mjs
+// The website's own test calls golden() and compares it with the stored file.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -10,7 +11,6 @@ import { guide } from '../../javascript/src/guide.ts';
 import { adjust } from '../../javascript/src/quantize.ts';
 import { zip } from '../../javascript/src/zip.ts';
 
-Date.now = () => 1234567890123;
 const print = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 /** The same test pictures are drawn by golden.rs. */
@@ -28,6 +28,8 @@ export function picture(kind, width, height) {
   return { width, height, data };
 }
 
+export async function golden() {
+Date.now = () => 1234567890123;
 const cases = [];
 const presets = Object.keys(PRESETS).filter((p) => p !== 'None');
 const dithers = ['none', 'floyd', 'atkinson', 'burkes', 'sierra', 'bayer2', 'bayer4'];
@@ -68,5 +70,11 @@ for (const c of cases) {
 }
 const files = [{ name: 'a.nbt', bytes: new Uint8Array([1, 2, 3]) }, { name: 'é_row1.dat', bytes: new Uint8Array(70000).fill(7) }];
 const spots = [[0, 0, 100, 2, 2, 91], [-65, 1000, -64, 1, 3, 384], [63, -64, 319, 1, 1, 1]].map((a) => { const g = guide(...a); return { in: a, fits: g.fits, highest: g.highest, spots: g.spots.map((s) => [s.row, s.column, ...s.x, ...s.z, ...s.file, ...s.middle].join(' ')) }; });
-fs.writeFileSync(new URL('golden.json', import.meta.url), JSON.stringify({ cases, zip: print(await zip(files)), guide: spots }, null, 1));
-console.log(cases.length, 'cases written');
+return { cases, zip: print(await zip(files)), guide: spots };
+}
+
+if (import.meta.main) {
+  const all = await golden();
+  fs.writeFileSync(new URL('golden.json', import.meta.url), JSON.stringify(all, null, 1));
+  console.log(all.cases.length, 'cases written');
+}

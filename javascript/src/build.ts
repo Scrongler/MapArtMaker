@@ -148,10 +148,16 @@ export function fileOnlyColors(img: PixelImage, colors: number[], o: QuantizeOpt
  */
 export function mapPart({ size: [, sy], palette, blocks }: Build, column: number, row: number): Build {
   const x0 = column * MAP, z0 = row * MAP;
+  // The blocks are in order of z, so halving finds the first one of a row.
+  const first = (z: number) => {
+    let low = 0, high = blocks.length / 4;
+    while (low < high) { const middle = (low + high) >> 1; if (blocks[middle * 4 + 2] < z) low = middle + 1; else high = middle; }
+    return low * 4;
+  };
   const out: number[] = [];
-  for (let i = 0; i < blocks.length; i += 4) {
-    const x = blocks[i] - x0, z = blocks[i + 2] - z0;
-    if (x >= 0 && x < MAP && z >= 0 && z <= MAP) out.push(x, blocks[i + 1], z, blocks[i + 3]);
+  for (let i = first(z0), end = first(z0 + MAP + 1); i < end; i += 4) {
+    const x = blocks[i] - x0;
+    if (x >= 0 && x < MAP) out.push(x, blocks[i + 1], blocks[i + 2] - z0, blocks[i + 3]);
   }
   return { size: [MAP, sy, MAP + 1], palette, blocks: Int32Array.from(out) };
 }

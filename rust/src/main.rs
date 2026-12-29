@@ -3,6 +3,7 @@
 use egui::*;
 use map_art_generator::{build::*, data::*, jobs::*, picture::*, quantize::{Dither, Match, Pixels, Stair}, saved::*, textures};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -153,8 +154,12 @@ fn work(tasks: Receiver<Task>, done: Sender<Done>, ctx: Context) {
 /// Tells pictures apart, to give the same one its crop back.
 fn crop_key(name: &str, file: &[u8]) -> String { format!("{name} {}", file.len()) }
 fn file_name_of(path: &Path) -> String { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
+/// Writes a file next to it first and then swaps the two, so a full disk or a crash never damages the old file.
 fn write_file(path: &Path, bytes: &[u8]) -> Result<String, String> {
-    std::fs::write(path, bytes).map(|_| format!("Saved {}.", file_name_of(path))).map_err(|e| format!("\"{}\" could not be saved: {e}", file_name_of(path)))
+    let new = path.with_file_name(format!("{}.{}.tmp", file_name_of(path), std::process::id()));
+    let done = std::fs::File::create(&new).and_then(|mut f| { f.write_all(bytes)?; f.sync_all() }).and_then(|_| std::fs::rename(&new, path));
+    if done.is_err() { let _ = std::fs::remove_file(&new); }
+    done.map(|_| format!("Saved {}.", file_name_of(path))).map_err(|e| format!("\"{}\" could not be saved: {e}", file_name_of(path)))
 }
 fn data_folder() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("APPDATA")?).join("map-art-generator-rust")) }
 
@@ -209,7 +214,7 @@ struct App {
     swap_to: String,
     /// The map as it looks after the swap, and which swap that is.
     swap_preview: Option<((String, String), MapTiles, usize)>,
-    stored: String,
+    stored: State,
     /// The presets as they were last stored.
     stored_presets: BTreeMap<String, Preset>,
     picture: Option<Arc<Picture>>,
@@ -286,7 +291,7 @@ impl App {
         let blank = ctx.load_texture("icons", ColorImage::filled([1, 1], Color32::TRANSPARENT), TextureOptions::NEAREST);
         let preset = if state.choices.is_empty() { "Everything".into() } else { String::new() };
         let mut app = Self {
-            stored: state.to_json(), stored_presets: state.presets.clone(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, made_job: 0, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, preview_zoom: 1.0,
+            stored: state.clone(), stored_presets: state.presets.clone(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, made_job: 0, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, preview_zoom: 1.0,
             logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), papers: [drawing(&ctx, PAPER, 26), drawing(&ctx, STONE, 41), drawing(&ctx, PLANKS, 41)], split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
             preset, past: vec![], future: vec![], now: None, fixed: None, building: String::new(), made_from: None, painting: false, paint_with: String::new(), stroke: None, brush: 1, fewer: 10, rare: None, find: String::new(), find_layer: None, section_find: String::new(), kept: None, asking: None, agreed: false, swap_from: String::new(), swap_to: String::new(), swap_preview: None, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
         };
@@ -485,7 +490,10 @@ impl App {
         let s = &self.state.settings;
         format!("{} {:?} {} {:?}", self.place(), s.bars, s.fill, s.fill_color)
     }
-    fn spots(&self) -> Spots { if self.state.paint.place == self.place() { self.state.paint.spots.clone() } else { Spots::new() } }
+    fn spots(&self) -> &Spots {
+        static NONE: Spots = Spots::new();
+        if self.state.paint.place == self.place() { &self.state.paint.spots } else { &NONE }
+    }
 
     // ---- Undo and redo ----
 
@@ -559,7 +567,7 @@ impl App {
         let Some(mut job) = self.job(s.columns as usize * MAP, s.rows as usize * MAP) else { return };
         self.record();
         self.building = self.place();
-        job.spots = self.spots();
+        job.spots = self.spots().clone();
         let _ = self.tasks.send(Task::Build(self.last_job, Box::new(job)));
     }
 
@@ -818,7 +826,7 @@ impl App {
             }
         }
         if !held && let Some((done, _)) = self.stroke.take() && !done.is_empty() {
-            let mut all = self.spots();
+            let mut all = self.spots().clone();
             for (i, id) in done { if id == ERASER { all.remove(&i); } else { all.insert(i, id); } }
             self.state.paint = Paint { place: self.place(), spots: all };
             self.changed(&ui.ctx().clone());
@@ -1530,7 +1538,7 @@ impl App {
                     let s = &self.state.settings;
                     let pixels = (s.columns * s.rows <= MAX_MAPS).then(|| self.job(s.columns as usize * MAP, s.rows as usize * MAP)).flatten().map(|job| scaled(&job));
                     let mut state = self.state.clone();
-                    state.paint.spots = self.spots();
+                    state.paint.spots = self.spots().clone();
                     let text = state.to_project(&self.picture_file, &p.file, self.center, pixels.as_ref());
                     if self.save_text(&format!("{}.mapart.json", p.name), &text) { self.kept = Some((state.swaps, state.paint.spots)); }
                 }
@@ -1542,14 +1550,15 @@ impl App {
 
     fn remember(&mut self) {
         if let Some(p) = &self.picture { self.state.crop = (crop_key(&self.picture_file, &p.file), self.center); }
-        if self.state.to_json() == self.stored { return; }
+        if self.state == self.stored { return; }
         if let Some(d) = data_folder() {
             let file = d.join("settings.json");
             if let Ok(stored) = std::fs::read_to_string(&file) { self.state.presets = merge_presets(&self.stored_presets, &self.state.presets, &stored); }
             if self.preset.strip_prefix("own:").is_some_and(|n| !self.state.presets.contains_key(n)) { self.preset.clear(); } // deleted in another window
-            let _ = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(file, self.state.to_json()));
+            let _ = std::fs::create_dir_all(&d); // when this fails, so does the next line
+            if let Err(e) = write_file(&file, self.state.to_json().as_bytes()) { self.error = format!("Your settings are not remembered. {e}"); }
         }
-        (self.stored, self.stored_presets) = (self.state.to_json(), self.state.presets.clone());
+        (self.stored, self.stored_presets) = (self.state.clone(), self.state.presets.clone());
     }
 }
 

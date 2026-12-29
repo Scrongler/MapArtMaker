@@ -1,6 +1,6 @@
 # Map Art Generator, JavaScript version
 
-The website, and the Windows app that shows the same page in its own window. Written in TypeScript, with Vite and Electron.
+The website. Written in TypeScript, with Vite. The Windows app that showed the same page in a window has ended; version 1.4.1 was its last.
 What the app does and how to use its files is in the [main README](../README.md).
 
 ## Build it
@@ -11,13 +11,11 @@ You need [Node.js](https://nodejs.org) 26 or newer. In PowerShell, in this folde
 npm.cmd install
 npm.cmd test
 npm.cmd run build
-npm.cmd run exe
 ```
 
 - `install` downloads the build tools (only needed once).
 - `test` checks that the preview, materials list and files agree.
 - `run build` makes the website: `dist/index.html`, one file that also works by double-clicking it.
-- `run exe` makes the website and `release/MapArtGenerator-JavaScript.exe`. The first time, it downloads Electron (about 150 MB).
 
 ## Publish it as a website
 
@@ -29,7 +27,7 @@ repository's settings.
 | Folder | Contents |
 |---|---|
 | `src` | The app. `main.ts` is the page, `worker.ts` does the slow work, `quantize.ts` picks colors, `build.ts` makes blocks, `export.ts` writes files |
-| `electron` | The window of the Windows app |
+| `electron` | The window of the ended Windows app, kept as it was |
 | `test` | Automatic tests, with their own readers for the saved files |
 | `tools` | Scripts that read the block data from Mojang's files. Only needed when Minecraft updates |
 | `data/raw` | What those scripts read, used by the tests |
