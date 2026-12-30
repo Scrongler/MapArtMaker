@@ -257,6 +257,8 @@ function changed() {
   original.width = Math.max(1, Math.round((512 * columns) / long));
   original.height = Math.max(1, Math.round((512 * rows) / long));
   drawPicture(original, picture.bitmap);
+  // A finger that moves up or down scrolls the page, unless the crop can move that way.
+  original.style.touchAction = field('fit').value === 'crop' && cropArea(picture.bitmap, columns / rows).h < picture.bitmap.height ? 'none' : 'pan-y';
   if (beforeWhat.value === 'original') drawBefore(); // the other one takes long, so it waits until things settle
   errorBox.hidden = true;
   status.textContent = 'Working…';
@@ -639,7 +641,9 @@ $<HTMLFormElement>('preset-form').onsubmit = (e) => {
   remember();
 };
 $('preset-delete').onclick = () => {
-  const { [presetSelect.value.slice(4)]: _, ...rest } = presets;
+  const name = presetSelect.value.slice(4);
+  if (!confirm(`Delete the preset "${name}"? Undo cannot bring it back.`)) return;
+  const { [name]: _, ...rest } = presets;
   presets = rest;
   listPresets();
   remember();
@@ -809,6 +813,7 @@ function drawProgress() {
   $('progress-box').hidden = !tops;
   if (!result || !tops) return;
   const canvas = $<HTMLCanvasElement>('progress');
+  canvas.hidden = !find && !result.parts.whole.some((p) => ticked.has(p.id)); // nothing to see yet
   drawColors(canvas, find ? result : { ...result, colors: progressColors(result.build!, result.colors, tops.block, ticked) });
   if (find) canvas.getContext('2d')!.drawImage($<HTMLCanvasElement>('find'), 0, 0);
   $('progress-title').textContent = find ? nameOf(find) : 'Progress';
@@ -935,6 +940,7 @@ $('parts-csv').onclick = () => {
   save(new Blob([[`Block,ID,Amount,Stack size,Stacks,Shulker boxes,Collected,Slots,Chests,Double chests${more ? ',Have,Missing' : ''}`, ...lines, ''].join('\r\n')]), `${picture!.name}_materials.csv`);
 };
 $('parts-untick').onclick = () => {
+  if (!ticked.size || !confirm('Untick all blocks? Undo cannot bring the ticks back.')) return;
   ticked.clear();
   listParts();
   drawProgress();

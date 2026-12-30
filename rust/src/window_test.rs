@@ -1,7 +1,7 @@
 //! Clicks through the whole window without a screen.
 use super::*;
 
-struct Robot { ctx: Context, app: App, time: f64, width: f32 }
+struct Robot { ctx: Context, app: App, time: f64, width: f32, height: f32 }
 
 /// Every piece of text on screen and where it is.
 fn texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
@@ -16,14 +16,14 @@ impl Robot {
     fn new() -> Self {
         let ctx = Context::default();
         let app = App::new(ctx.clone());
-        let mut robot = Self { ctx, app, time: 0.0, width: 1700.0 };
+        let mut robot = Self { ctx, app, time: 0.0, width: 1700.0, height: 7000.0 };
         robot.frame(vec![]);
         robot
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
         self.time += 0.05;
         // Tall enough that nothing has to be scrolled to.
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 7000.0))), time: Some(self.time), events, focused: true, ..Default::default() };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, self.height))), time: Some(self.time), events, focused: true, ..Default::default() };
         let app = &mut self.app;
         let output = self.ctx.run_ui(input, |ui| app.show(ui));
         let mut all = vec![];
@@ -431,8 +431,47 @@ fn everything_in_the_window_works() {
     r.app.open_path(&ctx, &file("cat.png"));
     assert!(shows(&mut r, "In-game map"));
     r.ready();
-    r.width = 1700.0;
+    // A low window shows the map whole as well: the page scrolls, not the map.
+    let wall = std::mem::replace(&mut r.app.state.settings.wall, false);
+    (r.width, r.height) = (620.0, 850.0);
     for _ in 0..3 { r.frame(vec![]); }
+    let top = r.frame(vec![]).iter().find(|(t, _)| t == "Choose a picture").unwrap().1.center();
+    r.frame(vec![Event::PointerMoved(top)]);
+    r.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -300.0), phase: TouchPhase::Move, modifiers: Modifiers::NONE }]);
+    for _ in 0..30 { r.frame(vec![]); }
+    let below = r.frame(vec![]).iter().find(|(t, _)| t == "Original picture").expect("the page does not scroll").1.top();
+    let map = r.ctx.read_response(Id::new("split")).unwrap().rect;
+    assert!(below >= map.bottom(), "{below} {map:?}");
+    r.app.state.settings.wall = wall;
+    (r.width, r.height) = (1700.0, 7000.0);
+    for _ in 0..3 { r.frame(vec![]); }
+
+    // What Undo cannot bring back is asked about first. The progress picture waits for the first tick.
+    let head = |r: &mut Robot| { let all = r.frame(vec![]); let y = |s: &str| all.iter().find(|(t, _)| t.starts_with(s)).unwrap().1.top(); y("Shulkers") - y("Progress") };
+    let ticks = std::mem::take(&mut r.app.state.ticked);
+    r.frame(vec![]);
+    let low = head(&mut r);
+    r.click("Untick all");
+    assert!(r.app.asking.is_none()); // nothing to lose
+    let first = r.parts()[0].clone();
+    r.app.state.ticked.insert(first);
+    r.frame(vec![]);
+    assert!(low < 60.0 && head(&mut r) > low + 100.0, "{low}");
+    for (answer, left) in [("Cancel", 1), ("Untick all", 0)] {
+        r.click("Untick all");
+        assert_eq!(r.app.state.ticked.len(), 1);
+        r.click(answer);
+        assert_eq!((r.app.state.ticked.len(), r.app.asking.is_none()), (left, true));
+    }
+    r.app.state.ticked = ticks;
+    let preset = std::mem::replace(&mut r.app.preset, "own:Ours".into());
+    for (answer, left) in [("Cancel", true), ("Delete", false)] {
+        r.click("Delete");
+        assert!(r.app.state.presets.contains_key("Ours"));
+        r.click(answer);
+        assert_eq!(r.app.state.presets.contains_key("Ours"), left);
+    }
+    r.app.preset = preset;
 
     // Several maps, one map's list, then too many.
     r.app.state.settings.columns = 2;

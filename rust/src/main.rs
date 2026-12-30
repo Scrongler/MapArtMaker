@@ -168,8 +168,8 @@ enum Sort { Name, Count, Stacks }
 #[derive(Clone, Copy, PartialEq)]
 enum Scope { Whole, Most, Map(usize) }
 
-/// A picture (name and file) or a project to open.
-enum Opening { Picture(String, Vec<u8>), Project(PathBuf) }
+/// A picture (name and file) or a project to open, a preset to delete, or all ticks to remove.
+enum Asking { Picture(String, Vec<u8>), Project(PathBuf), Preset(String), Untick }
 
 /// Everything a build is made from, for undo and redo.
 #[derive(Clone, PartialEq)]
@@ -207,8 +207,8 @@ struct App {
     section_find: String,
     /// The swaps and paint that were last saved in a project, or came out of one.
     kept: Option<(Swaps, Spots)>,
-    /// What waits for an answer, because opening it would lose swaps and paint; and whether the answer was yes.
-    asking: Option<Opening>,
+    /// What waits for an answer, because Undo cannot bring back what it takes away; and whether the answer was yes.
+    asking: Option<Asking>,
     agreed: bool,
     swap_from: String,
     swap_to: String,
@@ -380,19 +380,29 @@ impl App {
         let (swaps, spots) = (&self.state.swaps, &self.state.paint.spots);
         (swaps.is_empty() && spots.is_empty()) || self.kept.as_ref().is_some_and(|(a, b)| (a, b) == (swaps, spots))
     }
-    /// Asks before swaps and paint get lost. In the window itself: Windows' own message box never shows here while a file is opened at the start.
+    /// Asks before something gets lost for good. In the window itself: Windows' own message box never shows here while a file is opened at the start.
     fn ask_to_lose(&mut self, ctx: &Context) {
-        if self.asking.is_none() { return; }
+        let (words, go) = match &self.asking {
+            None => return,
+            Some(Asking::Preset(name)) => (format!("Delete the preset \"{name}\"? Undo cannot bring it back."), "Delete"),
+            Some(Asking::Untick) => ("Untick all blocks? Undo cannot bring the ticks back.".into(), "Untick all"),
+            Some(_) => (LOSE.into(), "Open it"),
+        };
         let (mut yes, mut no) = (false, false);
         let r = Modal::new(Id::new("lose")).show(ctx, |ui| {
             ui.set_max_width(400.0);
-            ui.label(LOSE);
+            ui.label(words);
             ui.add_space(6.0);
-            ui.horizontal(|ui| { yes = ui.button("Open it").blocky().clicked(); no = ui.button("Cancel").blocky().clicked(); });
+            ui.horizontal(|ui| { yes = ui.button(go).blocky().clicked(); no = ui.button("Cancel").blocky().clicked(); });
         });
         if !yes { if no || r.should_close() { self.asking = None; } return; }
         self.agreed = true;
-        match self.asking.take().unwrap() { Opening::Picture(name, file) => self.open_picture(ctx, &name, file), Opening::Project(path) => self.open_project(ctx, &path) }
+        match self.asking.take().unwrap() {
+            Asking::Picture(name, file) => self.open_picture(ctx, &name, file),
+            Asking::Project(path) => self.open_project(ctx, &path),
+            Asking::Preset(name) => { self.state.presets.remove(&name); self.preset.clear(); }
+            Asking::Untick => self.state.ticked.clear(),
+        }
         self.agreed = false;
     }
 
@@ -400,7 +410,7 @@ impl App {
         let opened = crop_key(name, &bytes);
         match Picture::open(name, bytes) {
             Ok(p) => {
-                if self.state.crop.0 != opened && !self.may_lose() { self.asking = Some(Opening::Picture(name.into(), p.file)); return; }
+                if self.state.crop.0 != opened && !self.may_lose() { self.asking = Some(Asking::Picture(name.into(), p.file)); return; }
                 self.picture = Some(Arc::new(p));
                 self.undithered_for = None;
                 self.picture_file = name.into();
@@ -429,7 +439,7 @@ impl App {
         };
         match Picture::open(&p.picture_name, p.picture) {
             Ok(picture) => {
-                if !self.may_lose() { self.asking = Some(Opening::Project(path.into())); return; }
+                if !self.may_lose() { self.asking = Some(Asking::Project(path.into())); return; }
                 self.state = next;
                 self.kept = Some((self.state.swaps.clone(), self.state.paint.spots.clone()));
                 self.picture = Some(Arc::new(picture));
@@ -852,10 +862,7 @@ impl App {
             });
             if let Some(name) = picked { self.use_preset(&ctx, name); }
             let own = self.preset.strip_prefix("own:").map(str::to_owned);
-            if ui.add_enabled(own.is_some(), Button::new("Delete")).blocky().clicked() {
-                self.state.presets.remove(&own.unwrap());
-                self.preset.clear();
-            }
+            if ui.add_enabled(own.is_some(), Button::new("Delete")).blocky().clicked() { self.asking = own.map(Asking::Preset); }
             if ui.button("Export").blocky().clicked() {
                 let name = if self.preset.is_empty() { "blocks" } else { self.preset.trim_start_matches("own:") }.to_owned();
                 let text = self.current_preset().to_file(&name);
@@ -1119,7 +1126,7 @@ impl App {
             ui.strong("In-game map");
             if ui.button("−").blocky().on_hover_text("Make preview smaller").clicked() { self.preview_zoom = (self.preview_zoom / 1.5).max(1.0); }
             if ui.button("+").blocky().on_hover_text("Make preview bigger").clicked() { self.preview_zoom = (self.preview_zoom * 1.5).min(16.0); }
-            ui.checkbox(&mut self.painting, "Paint");
+            tick_box(ui, &mut self.painting, "Paint");
             if self.hover.is_empty() { ui.weak("Drag the white line to compare"); } else { ui.label(&self.hover); }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1186,7 +1193,8 @@ impl App {
         let size = vec2(width, width * shape) * self.preview_zoom;
         let mut outer = size + 2.0 * around;
         if on_wall { outer.x = outer.x.max(room); }
-        ui.horizontal_top(|ui| { ui.add_space(((room - outer.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(width * shape + 2.0 * around.y + 14.0).scroll_source(containers::scroll_area::ScrollSource { drag: !self.painting, ..containers::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
+        let tall_enough = width * shape + 2.0 * around.y + 14.0; // the whole map, also when the window ends sooner: the page scrolls
+        ui.horizontal_top(|ui| { ui.add_space(((room - outer.x) / 2.0).max(0.0)); parchment().inner_margin(EDGE).show(ui, |ui| ScrollArea::both().id_salt("map").max_height(tall_enough).min_scrolled_height(tall_enough).scroll_source(containers::scroll_area::ScrollSource { drag: !self.painting, ..containers::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
             let (all, r) = ui.allocate_exact_size(outer, if self.painting { Sense::click_and_drag() } else { Sense::hover() });
             let rect = Rect::from_center_size(all.center(), size);
             if on_wall {
@@ -1317,7 +1325,7 @@ impl App {
             ui.add(DragValue::new(&mut row).range(1..=down));
             self.section = (row - 1) * across + column - 1;
             let mut finished = done.contains(&self.section);
-            if ui.checkbox(&mut finished, "Finished").changed() {
+            if tick_box(ui, &mut finished, "Finished").changed() {
                 if finished { done.insert(self.section); } else { done.remove(&self.section); }
                 (self.state.finished, self.state.finished_build) = (done.clone(), made.print);
             }
@@ -1433,7 +1441,7 @@ impl App {
             if ui.add_enabled(on, Button::new("Copy")).blocky().clicked() { ui.ctx().copy_text(parts_text(&parts, &self.state)); self.status = "Copied the materials list.".into(); }
             if ui.add_enabled(on, Button::new("TXT")).blocky().clicked() { let t = parts_text(&parts, &self.state); self.save_text(&format!("{base}_materials.txt"), &t); }
             if ui.add_enabled(on, Button::new("CSV")).blocky().clicked() { let t = parts_csv(&parts, &self.state); self.save_text(&format!("{base}_materials.csv"), &t); }
-            if ui.add_enabled(on, Button::new("Untick all")).blocky().clicked() { self.state.ticked.clear(); }
+            if ui.add_enabled(on, Button::new("Untick all")).blocky().clicked() && !self.state.ticked.is_empty() { self.asking = Some(Asking::Untick); }
         });
         let said = match self.scope {
             Scope::Most => "The most of each block that any single map needs".into(),
@@ -1449,12 +1457,14 @@ impl App {
         ui.weak(total);
         self.swap_box(ui);
         let shape = made.as_ref().filter(|m| m.build.is_some()).map(|m| m.height as f32 / m.width as f32);
+        // Nothing to see before the first tick, so then there are only the words.
+        let picture = !self.find.is_empty() || lists.whole.iter().any(|p| self.state.ticked.contains(&p.id));
         let progress = shape.map(|shape| {
-            let width = whole_map_width(ui.available_width(), ui.ctx().content_rect().height() * 0.38, shape);
+            let width = if !picture { 0.0 } else { whole_map_width(ui.available_width(), ui.ctx().content_rect().height() * 0.38, shape) };
             ui.allocate_exact_size(vec2(ui.available_width(), width * shape + 34.0), Sense::hover()).0
         });
         let words = self.parts_search.trim().to_lowercase();
-        let name_width = (ui.available_width() - 495.0).max(115.0); // the numbers need the rest
+        let name_width = (ui.available_width() - if parts.iter().all(|p| p.count < 10_000) { 430.0 } else { 495.0 }).max(115.0); // the numbers need the rest
         ScrollArea::horizontal().id_salt("parts").auto_shrink([false, true]).show(ui, |ui| Grid::new("parts").striped(true).num_columns(7).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
             for (text, key) in [("Block", Some(Sort::Name)), ("Amount", Some(Sort::Count)), ("Stacks", Some(Sort::Stacks)), ("Shulkers", None), ("Chests (double)", None), ("Have", None), ("Missing", None)] {
                 let Some(key) = key else { ui.strong(text); continue };
@@ -1467,9 +1477,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.set_max_width(name_width);
                     let edge = quiet(ui.visuals());
-                    let box_style = &mut ui.visuals_mut().widgets.inactive;
-                    (box_style.bg_fill, box_style.bg_stroke.color, box_style.corner_radius) = (box_style.weak_bg_fill, edge, CornerRadius::same(3));
-                    let mut changed = ui.checkbox(&mut on, "").on_hover_text("Collected").changed();
+                    let mut changed = tick_box(ui, &mut on, "").on_hover_text("Collected").changed();
                     let (rect, icon) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
                     self.paint_icon(ui, rect, &p.id);
                     let found = self.find == p.id;
@@ -1510,6 +1518,7 @@ impl App {
         let text = ui.painter().text(place.min + vec2(0.0, 5.0), Align2::LEFT_TOP, if self.find_layer.is_some() { name_of(&self.find) } else { "Progress".into() }, FontId::proportional(15.0), ui.visuals().strong_text_color());
         ui.painter().text(text.right_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, match &self.find_layer { None => "Tick a block to fill it in, or click its picture to find it.", Some((.., true)) => "in yellow, also on the big map.", Some(_) => "is only in the north row or under other blocks." }, FontId::proportional(13.0), quiet(ui.visuals()));
         let height = place.height() - 34.0;
+        if height < 1.0 { return; }
         let map = Rect::from_min_size(place.min + vec2(0.0, 28.0), vec2(height * made.width as f32 / made.height as f32, height));
         empty_background(ui, map);
         // While a block is lit up it shows here too, because this picture stays in sight.
@@ -1736,6 +1745,15 @@ fn group(ui: &mut Ui, name: &str) {
     ui.add_space(3.0);
     ui.separator();
     ui.label(RichText::new(name).size(12.0).color(quiet(ui.visuals())));
+}
+/// A tick box with an edge that shows on the background.
+fn tick_box(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+    ui.scope(|ui| {
+        let edge = quiet(ui.visuals());
+        let v = &mut ui.visuals_mut().widgets.inactive;
+        (v.bg_fill, v.bg_stroke.color, v.corner_radius) = (v.weak_bg_fill, edge, CornerRadius::same(3));
+        ui.checkbox(on, text)
+    }).inner
 }
 /// As tall as the buttons next to it.
 fn text_field(text: &mut String) -> TextEdit<'_> { TextEdit::singleline(text).margin(Margin::symmetric(8, 5)) }
