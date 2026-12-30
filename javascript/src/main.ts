@@ -41,6 +41,7 @@ let banned: string[] = [];
 let presets: Record<string, Preset> = {}, storedPresets = presets; // and as they were last stored
 let ticked = new Set<string>();
 let finished = new Set<number>(), finishedBuild = 0; // finished sections, and the fingerprint of the build they belong to
+const earlier = new Map<number, Set<number>>(); // the finished sections of builds that Undo can bring back
 let section = 0;
 let sort: { by: 'name' | 'count' | 'stacks'; down: boolean } = { by: 'count', down: true };
 let picture: { bitmap: ImageBitmap; name: string; file: File } | undefined;
@@ -53,7 +54,7 @@ let now: Step | undefined; // what the newest build is made from
 const past: Step[] = [], future: Step[] = [];
 let shown: { result: Result; tops?: ReturnType<typeof topBlocks>; step: Step; picture: typeof picture; place: string } | undefined;
 let building = ''; // the place of the build that was asked for last
-let kept = ''; // the swaps and paint that were last saved in a project, or came out of one
+let kept = '', keptProgress = '', downloaded = false; // the swaps and paint, and the progress, that were last saved in a project or came out of one; and whether that was a download
 let find = ''; // the block that is lit up on the map
 let previewZoom = 1;
 let lastBuild = 0, nextId = 1, timer = 0;
@@ -100,18 +101,22 @@ const sectionsHidden = () => !!shown?.result.build && finished.size > 0 && shown
 
 const PAINT_HIDDEN = 'The picture sits differently on the map now, so your painted blocks are hidden. Undo the change to get them back.';
 
-/** After painting or swapping, the finished sections that did not change stay finished. Returns how many did change. */
+/** After painting or swapping, the finished sections that did not change stay finished, and Undo brings the others back. Returns how many lost their tick. */
 function keepFinished(was: typeof shown): number {
-  const old = was?.result.build, build = shown!.result.build, step = shown!.step;
-  if (!old || !build || !finished.size || was!.picture !== picture || was!.result.print !== finishedBuild) return 0;
+  const old = was?.result.build, build = shown!.result.build, step = shown!.step, print = shown!.result.print!, before = finished;
+  if (!build || print === finishedBuild) return 0;
   const rest = ({ form, choices, banned, center }: Step) => JSON.stringify([{ ...form, support: '' }, choices, banned, center]);
-  const touched = was!.step.paint !== step.paint || JSON.stringify(was!.step.swaps) !== JSON.stringify(step.swaps);
-  if (!touched || rest(was!.step) !== rest(step)) return 0;
-  const same = sameSections(old, build), before = finished.size;
-  finished = new Set([...finished].filter((s) => same[s]));
-  finishedBuild = shown!.result.print!;
+  const touched = () => was!.step.paint !== step.paint || JSON.stringify(was!.step.swaps) !== JSON.stringify(step.swaps);
+  const follows = old && before.size && was!.picture === picture && was!.result.print === finishedBuild && touched() && rest(was!.step) === rest(step);
+  const back = earlier.get(print);
+  if (!follows && !back) return 0;
+  const same = follows ? sameSections(old, build) : [];
+  if (before.size) earlier.set(finishedBuild, before);
+  if (earlier.size > STEPS) earlier.delete(earlier.keys().next().value!);
+  finished = new Set([...[...before].filter((s) => same[s]), ...(back ?? [])]);
+  finishedBuild = print;
   remember();
-  return before - finished.size;
+  return [...before].filter((s) => !finished.has(s)).length;
 }
 
 function showError(message: string) {
@@ -141,9 +146,18 @@ function showHeight() {
 // ---- Picture ----
 
 const work = () => JSON.stringify([swaps, packSpots(paint.spots)]);
-const LOSE = 'Your painted blocks and swaps will be removed, and Undo cannot bring them back. To keep them, cancel and save the project first.\n\nOpen it anyway?';
-/** Asks before swaps and paint that are in no project get lost. */
-const mayLose = () => ['[{},{}]', kept].includes(work()) || confirm(LOSE);
+const progress = ({ have, ticked, finished }: Partial<Saved>) => JSON.stringify([have ?? {}, ticked ?? [], finished?.sections?.length ? finished : 0]);
+const LOSE = 'Your painted blocks, swaps and collected ticks will be removed, and Undo cannot bring them back. To keep them, cancel and save the project first.\n\nOpen it anyway?';
+const LOSE_PROJECT = 'The project replaces your painted blocks, swaps, collected ticks, finished sections and Have numbers, and Undo cannot bring them back. To keep them, cancel and save your own project first.\n\nOpen it anyway?';
+const ARRIVED = 'Did your saved project arrive in your downloads? This page cannot see that. If it did not, cancel and save it again.\n\nOpen it anyway?';
+/** Asks before work that is in no project gets lost. A project also replaces the progress; another picture only takes the ticks. */
+function mayLose(project?: Project) {
+  const done = progress(settings()), blocks = work();
+  const free = project ? [progress({}), progress(project)].includes(done) : !ticked.size;
+  if (blocks === '[{},{}]' && free) return true;
+  const saved = ['[{},{}]', kept].includes(blocks) && (free || done === keptProgress);
+  return (saved && !downloaded) || confirm(saved ? ARRIVED : project ? LOSE_PROJECT : LOSE);
+}
 
 async function load(file: File | undefined, asked = false): Promise<void> {
   if (!file) return;
@@ -161,9 +175,11 @@ async function load(file: File | undefined, asked = false): Promise<void> {
     $<HTMLButtonElement>('project-save').disabled = false;
     $('examples').hidden = true;
     compareBox.hidden = false;
-    if (opened !== cropOf) { // the same picture keeps its crop, paint and swaps
+    if (opened !== cropOf) { // the same picture keeps its crop, paint, swaps and ticks
       [swaps, paint, fixed, now] = [{}, { place: '', spots: NO_SPOTS }, undefined, undefined];
+      ticked = new Set();
       past.length = future.length = 0;
+      earlier.clear();
       showSteps();
       center = { x: 0.5, y: 0.5 };
       field('zoom').value = '1';
@@ -1179,7 +1195,9 @@ $('section-pick').onclick = (e) => {
   goToSection(((e.clientX - left) / width) * across, ((e.clientY - top) / height) * (sectionCount() / across));
 };
 sectionDone.onchange = () => {
+  if (sectionsHidden()) earlier.clear(); // a new list
   finished = finishedHere();
+  if (!sectionDone.checked) earlier.forEach((sections) => sections.delete(section));
   finished[sectionDone.checked ? 'add' : 'delete'](section);
   finishedBuild = shown!.result.print!;
   showSection();
@@ -1247,6 +1265,7 @@ $('place').onsubmit = (e) => e.preventDefault();
 
 // ---- Projects ----
 
+const NOT_SAVED = 'Your hidden painted blocks are not in the project. To save them too, undo the change that hid them and save again.';
 $('project-save').onclick = () => {
   const { file, name } = picture!;
   const reader = new FileReader();
@@ -1256,7 +1275,8 @@ $('project-save').onclick = () => {
     const pixels = columns * rows <= MAX_MAPS ? await pack(makeJob(columns * MAP, rows * MAP).image) : undefined;
     const project: Project = { app: STORE, ...settings(), paint: { spots: packSpots(spots()) }, pixels, center, picture: { name: file.name || name, data: reader.result as string } };
     save(new Blob([JSON.stringify(project)]), `${name}.mapart.json`, $<HTMLButtonElement>('project-save'));
-    kept = JSON.stringify([project.swaps, project.paint.spots]);
+    if (paint.spots.size && !spots().size) status.textContent += ` ${NOT_SAVED}`;
+    [kept, keptProgress, downloaded] = [JSON.stringify([project.swaps, project.paint.spots]), progress(project), true];
   };
   reader.readAsDataURL(file);
 };
@@ -1266,12 +1286,13 @@ async function openProject(file: File) {
     const project: Project = JSON.parse(await file.text());
     if (project.app !== STORE || !project.picture.data.startsWith('data:')) throw new Error();
     const blob = await (await fetch(project.picture.data)).blob(), image = await unpack(project.pixels);
-    if (!mayLose()) return;
+    if (!mayLose(project)) return;
     const before = picture;
     await load(new File([blob], String(project.picture.name).replace(/\.json$/i, ''), { type: blob.type }), true);
     if (picture === before) return; // the picture inside is damaged; load() has said so
     [swaps, paint, fixed, now] = [{}, { place: '', spots: NO_SPOTS }, undefined, undefined];
     past.length = future.length = 0;
+    earlier.clear();
     showSteps();
     applySettings(project);
     const { x, y } = project.center;
@@ -1280,7 +1301,7 @@ async function openProject(file: File) {
     blocksChanged(); // this also moves the crop inside the picture
     paint = { ...paint, place: place() };
     if (image) fixed = { framing: framing(), image };
-    kept = work();
+    [kept, keptProgress, downloaded] = [work(), progress(settings()), false];
     remember();
   } catch {
     showError(`"${file.name}" is not a project saved by this app.`);

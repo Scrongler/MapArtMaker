@@ -19,7 +19,9 @@ const READING: &str = "Reading textures…";
 const HIDDEN: &str = "The build changed, so your finished sections are hidden. Undo the change to get them back. Ticking a section now starts a new list.";
 const PAINT_HIDDEN: &str = "The picture sits differently on the map now, so your painted blocks are hidden. Undo the change to get them back.";
 const ERASER: &str = "eraser";
-const LOSE: &str = "Your painted blocks and swaps will be removed, and Undo cannot bring them back. To keep them, cancel and save the project first.\n\nOpen it anyway?";
+const LOSE: &str = "Your painted blocks, swaps and collected ticks will be removed, and Undo cannot bring them back. To keep them, cancel and save the project first.\n\nOpen it anyway?";
+const LOSE_PROJECT: &str = "The project replaces your painted blocks, swaps, collected ticks, finished sections and Have numbers, and Undo cannot bring them back. To keep them, cancel and save your own project first.\n\nOpen it anyway?";
+const NOT_SAVED: &str = "Your hidden painted blocks are not in the project. To save them too, undo the change that hid them and save again.";
 /// Steps that can be undone.
 const STEPS: usize = 100;
 /// Largest texture piece; the preview of a big build is cut into these.
@@ -205,8 +207,10 @@ struct App {
     find_layer: Option<(String, MapTiles, bool)>,
     /// The block of the section's list that the mouse is on.
     section_find: String,
-    /// The swaps and paint that were last saved in a project, or came out of one.
-    kept: Option<(Swaps, Spots)>,
+    /// What was last saved in a project, or came out of one.
+    kept: Option<State>,
+    /// The finished sections of builds that Undo can bring back, by fingerprint, oldest first.
+    earlier: Vec<(u32, BTreeSet<usize>)>,
     /// What waits for an answer, because Undo cannot bring back what it takes away; and whether the answer was yes.
     asking: Option<Asking>,
     agreed: bool,
@@ -293,7 +297,7 @@ impl App {
         let mut app = Self {
             stored: state.clone(), stored_presets: state.presets.clone(), state, picture: None, picture_file: String::new(), center: [0.5; 2], made: None, made_job: 0, original: None, before_undithered: false, light: 0, undithered: vec![], undithered_for: None, undithered_job: 0, preview: vec![], progress: None, section: 0, section_parts: None, preview_zoom: 1.0,
             logo: ctx.load_texture("logo", logo(), TextureOptions::NEAREST), title: ctx.load_texture("title", title(), TextureOptions::NEAREST), wall: drawing(&ctx, WALL, 255), papers: [drawing(&ctx, PAPER, 26), drawing(&ctx, STONE, 41), drawing(&ctx, PLANKS, 41)], split: 0.0, tab: TABS[0], icons: blank, icon_at: HashMap::new(), tasks, done, done_sender, choices: 0, applied: 0, texture_note: String::new(), examples: vec![], compared: vec![], compare_job: 0, last_job: 0, build_at: None, error: String::new(), status: "Choose a picture to begin.".into(), hover: String::new(),
-            preset, past: vec![], future: vec![], now: None, fixed: None, building: String::new(), made_from: None, painting: false, paint_with: String::new(), stroke: None, brush: 1, fewer: 10, rare: None, find: String::new(), find_layer: None, section_find: String::new(), kept: None, asking: None, agreed: false, swap_from: String::new(), swap_to: String::new(), swap_preview: None, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
+            preset, past: vec![], future: vec![], now: None, fixed: None, building: String::new(), made_from: None, painting: false, paint_with: String::new(), stroke: None, brush: 1, fewer: 10, rare: None, find: String::new(), find_layer: None, section_find: String::new(), kept: None, earlier: vec![], asking: None, agreed: false, swap_from: String::new(), swap_to: String::new(), swap_preview: None, preset_name: String::new(), search: String::new(), ban: String::new(), parts_search: String::new(), sort: (Sort::Count, true), saving: "", saved: None, scope: Scope::Whole,
         };
         let icons = stored_icons();
         if icons.is_empty() {
@@ -374,11 +378,14 @@ impl App {
         }
     }
 
-    /// Whether nothing would be lost, or the user agreed to it: only swaps and paint that are in no project count.
-    fn may_lose(&mut self) -> bool {
+    /// Whether nothing would be lost that is in no project, or the user agreed to it. A project also replaces the progress; another picture only takes the ticks.
+    fn may_lose(&mut self, project: Option<&State>) -> bool {
         if std::mem::take(&mut self.agreed) { return true; }
-        let (swaps, spots) = (&self.state.swaps, &self.state.paint.spots);
-        (swaps.is_empty() && spots.is_empty()) || self.kept.as_ref().is_some_and(|(a, b)| (a, b) == (swaps, spots))
+        let s = &self.state;
+        let same = |o: &State| o.have == s.have && o.ticked == s.ticked && o.finished == s.finished && (s.finished.is_empty() || o.finished_build == s.finished_build);
+        let kept = self.kept.as_ref();
+        let free = match project { Some(p) => same(&State::default()) || same(p), None => s.ticked.is_empty() };
+        ((s.swaps.is_empty() && s.paint.spots.is_empty()) || kept.is_some_and(|k| k.swaps == s.swaps && k.paint.spots == s.paint.spots)) && (free || kept.is_some_and(same))
     }
     /// Asks before something gets lost for good. In the window itself: Windows' own message box never shows here while a file is opened at the start.
     fn ask_to_lose(&mut self, ctx: &Context) {
@@ -386,7 +393,8 @@ impl App {
             None => return,
             Some(Asking::Preset(name)) => (format!("Delete the preset \"{name}\"? Undo cannot bring it back."), "Delete"),
             Some(Asking::Untick) => ("Untick all blocks? Undo cannot bring the ticks back.".into(), "Untick all"),
-            Some(_) => (LOSE.into(), "Open it"),
+            Some(Asking::Picture(..)) => (LOSE.into(), "Open it"),
+            Some(Asking::Project(_)) => (LOSE_PROJECT.into(), "Open it"),
         };
         let (mut yes, mut no) = (false, false);
         let r = Modal::new(Id::new("lose")).show(ctx, |ui| {
@@ -410,15 +418,16 @@ impl App {
         let opened = crop_key(name, &bytes);
         match Picture::open(name, bytes) {
             Ok(p) => {
-                if self.state.crop.0 != opened && !self.may_lose() { self.asking = Some(Asking::Picture(name.into(), p.file)); return; }
+                if self.state.crop.0 != opened && !self.may_lose(None) { self.asking = Some(Asking::Picture(name.into(), p.file)); return; }
                 self.picture = Some(Arc::new(p));
                 self.undithered_for = None;
                 self.picture_file = name.into();
-                // The same picture keeps its crop.
+                // The same picture keeps its crop, paint, swaps and ticks.
                 if self.state.crop.0 == opened { self.center = self.state.crop.1; }
                 else {
                     (self.center, self.state.settings.zoom) = ([0.5; 2], 1.0);
                     (self.state.swaps, self.state.paint, self.fixed) = (Swaps::new(), Paint::default(), None);
+                    self.state.ticked.clear();
                     self.forget_steps();
                 }
                 self.tab = TABS[0];
@@ -439,9 +448,9 @@ impl App {
         };
         match Picture::open(&p.picture_name, p.picture) {
             Ok(picture) => {
-                if !self.may_lose() { self.asking = Some(Asking::Project(path.into())); return; }
+                if !self.may_lose(Some(&next)) { self.asking = Some(Asking::Project(path.into())); return; }
                 self.state = next;
-                self.kept = Some((self.state.swaps.clone(), self.state.paint.spots.clone()));
+                self.kept = Some(self.state.clone());
                 self.picture = Some(Arc::new(picture));
                 self.undithered_for = None;
                 self.picture_file = p.picture_name;
@@ -524,6 +533,7 @@ impl App {
     fn forget_steps(&mut self) {
         self.past.clear();
         self.future.clear();
+        self.earlier.clear();
         self.now = None;
     }
     fn travel(&mut self, ctx: &Context, back: bool) {
@@ -663,20 +673,30 @@ impl App {
         }
     }
 
-    /// After painting or swapping, the finished sections that did not change stay finished. Returns how many did change.
+    /// After painting or swapping, the finished sections that did not change stay finished, and Undo brings the others back. Returns how many lost their tick.
     fn keep_finished(&mut self, made: &Made) -> usize {
         let step = self.step();
-        let (Some(old), Some((was, picture, _))) = (&self.made, &self.made_from) else { return 0 };
-        let (Some(a), Some(b)) = (&old.build, &made.build) else { return 0 };
+        let Some(b) = &made.build else { return 0 };
+        if made.print == self.state.finished_build { return 0; }
         let rest = |s: &Step| (Settings { support: String::new(), ..s.settings.clone() }, s.choices.clone(), s.banned.clone(), s.center);
-        let same_picture = self.picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, picture));
-        let touched = was.paint != step.paint || was.swaps != step.swaps;
-        if self.state.finished.is_empty() || !same_picture || old.print != self.state.finished_build || !touched || rest(was) != rest(&step) { return 0; }
-        let same = same_sections(a, b);
-        let before = self.state.finished.len();
-        self.state.finished.retain(|&s| same.get(s) == Some(&true));
+        let before = self.state.finished.clone();
+        let same = self.made.as_ref().zip(self.made_from.as_ref()).and_then(|(old, (was, picture, _))| {
+            let same_picture = self.picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, picture));
+            let touched = was.paint != step.paint || was.swaps != step.swaps;
+            let follows = !before.is_empty() && same_picture && old.print == self.state.finished_build && touched && rest(was) == rest(&step);
+            old.build.as_ref().filter(|_| follows).map(|a| same_sections(a, b))
+        });
+        let back = self.earlier.iter().find(|(print, _)| *print == made.print).map(|(_, s)| s.clone());
+        if same.is_none() && back.is_none() { return 0; }
+        if !before.is_empty() {
+            self.earlier.retain(|(print, _)| *print != self.state.finished_build);
+            self.earlier.push((self.state.finished_build, before.clone()));
+            if self.earlier.len() > STEPS { self.earlier.remove(0); }
+        }
+        let same = same.unwrap_or_default();
+        self.state.finished = before.iter().copied().filter(|&s| same.get(s) == Some(&true)).chain(back.unwrap_or_default()).collect();
         self.state.finished_build = made.print;
-        before - self.state.finished.len()
+        before.difference(&self.state.finished).count()
     }
 
     // ---- Swap a block, and paint ----
@@ -1326,7 +1346,8 @@ impl App {
             self.section = (row - 1) * across + column - 1;
             let mut finished = done.contains(&self.section);
             if tick_box(ui, &mut finished, "Finished").changed() {
-                if finished { done.insert(self.section); } else { done.remove(&self.section); }
+                if hidden { self.earlier.clear(); } // a new list
+                if finished { done.insert(self.section); } else { done.remove(&self.section); self.earlier.iter_mut().for_each(|(_, s)| { s.remove(&self.section); }); }
                 (self.state.finished, self.state.finished_build) = (done.clone(), made.print);
             }
             let next = (1..=count).map(|i| (self.section + i) % count).find(|s| !done.contains(s));
@@ -1549,7 +1570,10 @@ impl App {
                     let mut state = self.state.clone();
                     state.paint.spots = self.spots().clone();
                     let text = state.to_project(&self.picture_file, &p.file, self.center, pixels.as_ref());
-                    if self.save_text(&format!("{}.mapart.json", p.name), &text) { self.kept = Some((state.swaps, state.paint.spots)); }
+                    if self.save_text(&format!("{}.mapart.json", p.name), &text) {
+                        if !self.state.paint.spots.is_empty() && state.paint.spots.is_empty() { self.status = format!("{} {NOT_SAVED}", self.status); }
+                        self.kept = Some(state);
+                    }
                 }
                 if ui.add_enabled(!self.future.is_empty(), Button::new("Redo")).blocky().on_hover_text("Ctrl+Y").clicked() { self.travel(&ctx, false); }
                 if ui.add_enabled(!self.past.is_empty(), Button::new("Undo")).blocky().on_hover_text("Ctrl+Z").clicked() { self.travel(&ctx, true); }

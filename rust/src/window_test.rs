@@ -298,6 +298,12 @@ fn everything_in_the_window_works() {
     for (name, want) in [("cat.png", crop), ("cat2.png", ([0.5; 2], 1.0))] {
         if name == "cat2.png" { std::fs::copy(file("cat.png"), file(name)).unwrap(); }
         again.app.open_path(&ctx, &file(name));
+        if name == "cat2.png" {
+            assert!(!again.app.state.ticked.is_empty() && again.app.asking.is_some()); // the ticks go, so it asks
+            for _ in 0..3 { again.frame(vec![]); }
+            again.click("Open it");
+            assert!(again.app.state.ticked.is_empty());
+        }
         assert_eq!((again.app.center, again.app.state.settings.zoom), want);
     }
 
@@ -342,9 +348,11 @@ fn everything_in_the_window_works() {
     r.frame(vec![ctrl(Key::Z)]);
     r.ready();
     assert_eq!(count(&r, "diamond_block"), 0);
+    assert_eq!(r.app.state.finished, [0, 36].into()); // Undo brings the tick back too
     r.frame(vec![ctrl(Key::Y)]);
     r.ready();
     assert_eq!(count(&r, "diamond_block"), 1);
+    assert_eq!(r.app.state.finished, [0].into());
     r.click("Paint");
 
     // A swap takes the block off the map, and its button stops it.
@@ -379,9 +387,19 @@ fn everything_in_the_window_works() {
     assert!(r.frame(vec![]).iter().any(|(t, _)| t == LOSE));
     r.click("Cancel");
     assert!(r.app.asking.is_none() && r.app.picture_file == "cat.png" && r.app.state.paint.spots.len() == 13);
-    r.app.kept = Some((r.app.state.swaps.clone(), r.app.state.paint.spots.clone()));
-    assert!(r.app.may_lose());
-    r.app.kept = None;
+    r.app.kept = Some(r.app.state.clone());
+    assert!(r.app.may_lose(None));
+    // Ticks count too, and for a project all progress, unless the project holds the same.
+    let (before, empty) = (r.app.state.clone(), State::default());
+    (r.app.state.swaps, r.app.state.paint, r.app.kept) = (Swaps::new(), Paint::default(), None);
+    r.app.state.ticked = ["stone".to_owned()].into();
+    assert!(!r.app.may_lose(None) && !r.app.may_lose(Some(&empty)));
+    let same = r.app.state.clone();
+    assert!(r.app.may_lose(Some(&same)));
+    r.app.state.ticked.clear();
+    r.app.state.have = [("stone".to_owned(), 5)].into();
+    assert!(r.app.may_lose(None) && !r.app.may_lose(Some(&empty)));
+    r.app.state = before;
 
     // The rare blocks go, the painted ones stay.
     r.click("Remove rare blocks");
@@ -515,6 +533,11 @@ fn everything_in_the_window_works() {
     r.ready();
     assert_ne!(r.app.state.settings.support, "stone");
     r.app.open_path(&ctx, &file("cat.mapart.json"));
+    if r.app.asking.is_some() {
+        for _ in 0..3 { r.frame(vec![]); }
+        assert!(says(&mut r, LOSE_PROJECT));
+        r.click("Open it");
+    }
     r.ready();
     assert_eq!(r.app.center, center);
     assert_eq!(r.app.state, state);
